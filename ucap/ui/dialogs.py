@@ -119,13 +119,14 @@ def name_speakers(win, m: dict, focus: str | None = None) -> bool:
 
 
 class AccuracyDialog:
-    """Correct own recordings one by one, then see which model gets the fewest words wrong."""
+    """Correct own recordings one by one: Ucap learns from them, and they show which model gets the fewest words
+    wrong. Opens at the recording behind `entry` (a history entry), so that a correction can also be changed."""
 
-    def __init__(self, win):
+    def __init__(self, win, entry: dict | None = None):
         self.win, self.app, self.t = win, win.app, win.t
         self.data = accuracy.Corrections()
         self.skipped: set[str] = set()
-        self.file, self.best, self.closed = None, "", False
+        self.file, self.heard, self.best, self.closed = None, "", "", False
         self.d, lay = _dialog(win, self.t("acc_title"), 660, 560)
         self.d.finished.connect(lambda _: setattr(self, "closed", True))
         lay.addWidget(_label(self.t("acc_help", need=accuracy.NEEDED), "Muted", wrap=True))
@@ -153,17 +154,18 @@ class AccuracyDialog:
         self.use = _button("", True, self._use)
         self.use.hide()
         lay.addWidget(self.use, 0, Qt.AlignLeft)
-        self._next()
+        self._next(self.data.recording_of(entry) if entry else None)
 
     def exec(self) -> None:
         self.d.exec()
 
-    def _next(self) -> None:
+    def _next(self, file=None) -> None:
         player.stop()
-        left = [f for f in self.data.files() if not self.data.texts.get(f.name) and f.name not in self.skipped]
+        left = [f for f in self.data.files() if not self.data.text(f) and f.name not in self.skipped]
         done = len(self.data.corrected())
-        self.file = left[0] if left else None
-        self.text.setPlainText(self.data.heard_then(self.file, self.app.history.items) if self.file else "")
+        self.file = file or (left[0] if left else None)
+        self.heard = self.data.heard_then(self.file, self.app.history.items) if self.file else ""
+        self.text.setPlainText(self.file and self.data.text(self.file) or self.heard)
         self.text.setPlaceholderText("" if self.file else self.t("acc_all_done" if self.data.files() else "acc_none"))
         self.count.setText(self.t("acc_count", done=done, left=len(left)))
         for w in (self.play, self.keep, self.skip, self.text):
@@ -171,8 +173,8 @@ class AccuracyDialog:
         self.run.setEnabled(done >= accuracy.NEEDED and self.app.has_key())
 
     def _save(self) -> None:
-        if self.text.toPlainText().strip():
-            self.data.save(self.file, self.text.toPlainText())
+        if self.text.toPlainText().strip() or self.data.text(self.file):
+            self.data.save(self.file, self.text.toPlainText(), self.heard)
             self._next()
 
     def _skip(self) -> None:
@@ -180,7 +182,7 @@ class AccuracyDialog:
         self._next()
 
     def _compare(self) -> None:
-        s, items = self.app.settings, self.data.corrected()
+        s = self.app.settings
         models = accuracy.candidates(s["model"], list(s["model_list"]))
         language, dictionary = s["language"], list(s["dictionary"])
         self.run.setEnabled(False)
@@ -194,7 +196,7 @@ class AccuracyDialog:
             self.app.post(("call", call))
 
         def work():
-            rows = accuracy.compare(self.app.pool, models, items, language, dictionary, lambda done, total: on_gui(
+            rows = accuracy.compare(self.app.pool, models, self.data, language, dictionary, lambda done, total: on_gui(
                 self.result.setText, self.t("acc_running", done=done, total=total)), lambda: self.closed)
             if rows:
                 on_gui(self._show, rows)

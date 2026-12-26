@@ -25,8 +25,11 @@ Suara Anda dikirim **sekali** ke Gemini API (Google), yang mengubahnya menjadi t
 **Pembersihan otomatis oleh Gemini**
 - Transkripsi sesuai bahasa yang diucapkan, termasuk campuran dalam satu kalimat (Otomatis), atau pilih salah satu
   dari 21 bahasa, termasuk **Hokkien Medan** (campur Indonesia/Inggris, ditulis dengan ejaan Latin gaya chat
-  Medan: `Gua ai khi pasar, lu mau ikut bo?`) dan **Hokkien (aksara Han)** (kata tanpa aksara umum ditulis dalam
-  Pe̍h-ōe-jī). Mode Otomatis juga menulis Hokkien Indonesia dengan ejaan Latin.
+  Medan: `Wa ai khi pasat, lu ai toe bo?`) dan **Hokkien (aksara Han)** (kata tanpa aksara umum ditulis dalam
+  Pe̍h-ōe-jī).
+- Mode Otomatis memakai aturan dan kosakata Hokkien Medan yang sama dengan mode Hokkien Medan (lebih dari 500 kata dan
+  frasa, di `ucap/hokkien.py`). Ejaan Hokkien Medan tidak baku; kata yang ditulis lain dari kebiasaan Anda bisa
+  diajarkan lewat **Betulkan teks** di tab Riwayat.
 - Aksara non-Latin diberi ejaan Latin dalam kurung: Mandarin → Pinyin, Hokkien → Pe̍h-ōe-jī, Jepang → romaji,
   Korea → romanisasi, lainnya → transliterasi umum. Contoh: `我们明天开会。(Wǒmen míngtiān kāihuì.)`.
   Bisa dimatikan di tab Umum. Berlaku juga untuk transkrip dan notulen rapat.
@@ -61,10 +64,12 @@ Suara Anda dikirim **sekali** ke Gemini API (Google), yang mengubahnya menjadi t
 - **Mati per aplikasi**: di tab Gaya per aplikasi pilih gaya *Mati* untuk aplikasi tertentu (mis. game).
 - **Rapat**: rekam rapat, lalu dapatkan transkrip per pembicara, notulen rinci, dan tanya jawab. Lihat bagian
   [Rapat](#rapat).
-- **Uji akurasi** (tab Riwayat): dengarkan rekaman dikte Anda sendiri, betulkan teksnya, lalu Ucap menghitung
-  berapa persen kata yang salah di tiap model dan menawarkan model yang paling tepat. Butuh minimal 5 rekaman yang
-  dibetulkan; 20 memberi hasil yang lebih bisa dipercaya. Rekaman tersedia bila opsi "Simpan 100 rekaman audio
-  terakhir" di tab Umum menyala.
+- **Betulkan teks** (tab Riwayat): pilih dikte yang salah, dengarkan rekamannya, betulkan teksnya, simpan. Mulai 5
+  rekaman, Ucap menyertakan sampai 8 rekaman yang paling banyak salahnya (paling lama 60 detik) sebagai contoh di setiap
+  dikte, jadi Gemini mendengar suara Anda dan melihat ejaan Anda. Kosongkan teksnya untuk membatalkan koreksi.
+- **Uji akurasi** (di jendela yang sama): Ucap menghitung berapa persen kata yang salah di tiap model dan menawarkan
+  model yang paling tepat. 20 rekaman memberi hasil yang lebih bisa dipercaya. Rekaman tersedia bila opsi "Simpan 100
+  rekaman audio terakhir" di tab Umum menyala; rekaman yang sudah dibetulkan tidak ikut terhapus.
 - **Peringatan tombol bentrok**: tombol pintas yang sama atau saling mencakup ditolak saat direkam, dan
   diberi tanda jika sudah tersimpan seperti itu.
 - **Konteks jendela**: judul jendela aktif (mis. nama kontak di WhatsApp, nama file di VS Code) dikirim ke
@@ -107,7 +112,7 @@ langsung direkam selagi rapat sebelumnya masih diproses.
 - **Ingat suara** (mati bawaan): potongan suara paling lama 8 detik per orang disimpan di komputer ini, supaya orang
   itu dikenali di rapat berikutnya. Minta izin orangnya dulu.
 - Hokkien tidak termasuk bahasa yang didukung `gemini-transcribe-1`. Pada bahasa ucapan Otomatis atau Hokkien, model
-  Gemini umum mendengarkan ulang dan membetulkan kata-katanya, dengan kosakata Hokkien Medan bila dipilih.
+  Gemini umum mendengarkan ulang dan membetulkan kata-katanya dengan kosakata Hokkien Medan.
 
 **Notulen**
 - Peserta, ringkasan, kelanjutan rapat sebelumnya, pembahasan per topik (siapa bilang apa, angka, alasan), keputusan,
@@ -257,6 +262,7 @@ Merilis versi baru:
   Label, urutan dan status kunci ada di `settings.json`; kunci rahasia tidak pernah ditulis ke pengaturan,
   log, riwayat, atau `quota.json`.
 - Audio dikte dikirim ke Google Gemini untuk diproses dan tidak disimpan di komputer, kecuali Anda menyalakan opsinya.
+  Rekaman yang Anda betulkan ikut dikirim lagi sebagai contoh di dikte berikutnya.
 - **Kunci gratis dan berbayar berbeda.** Dengan kunci gratis, Google boleh memakai isi yang dikirim (dikte, audio dan
   tangkapan layar rapat) untuk mengembangkan produknya. Dengan kunci berbayar tidak. Lihat
   https://aistudio.google.com/docs/pricing. Untuk rapat rahasia, pakai kunci berbayar.
@@ -280,7 +286,8 @@ Merilis versi baru:
 | `ucap/transcriber.py` | Suara → giliran bicara (pembicara, waktu, bahasa, teks) |
 | `ucap/speakers.py` | Mengenali suara Anda, contoh suara antar bagian, suara yang diingat |
 | `ucap/meetings.py` | Rapat tersimpan, prompt notulen dan tanya jawab |
-| `ucap/accuracy.py` | Uji akurasi model dengan rekaman sendiri |
+| `ucap/accuracy.py` | Koreksi pengguna: contoh untuk dikte berikutnya dan uji akurasi model |
+| `ucap/hokkien.py` | Ejaan dan kosakata Hokkien Medan |
 | `ucap/player.py` | Memutar potongan audio |
 | `ucap/hotkey.py` | Mesin status tahan / ketuk-dua-kali / Esc + hook keyboard global |
 | `ucap/gemini_client.py` | Prompt sistem, strategi kunci → model per dikte, pemetaan pesan galat |

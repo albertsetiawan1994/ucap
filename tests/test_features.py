@@ -250,14 +250,16 @@ def test_search_and_markdown():
 
 
 # ---- audio folder ----
-def test_prune_audio_keeps_newest(tmp_path):
+def test_prune_audio_keeps_newest_and_corrected(tmp_path, monkeypatch):
     import os
+    monkeypatch.setenv("APPDATA", str(tmp_path / "data"))
+    (storage.data_dir() / "accuracy.json").write_text('{"0.wav": {"text": "halo", "wrong": 1}}', encoding="utf-8")
     for i in range(5):
         f = tmp_path / f"{i}.wav"
         f.write_bytes(b"x")
         os.utime(f, (i, i))
     storage.prune_audio(tmp_path, limit=2)
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["3.wav", "4.wav"]
+    assert sorted(p.name for p in tmp_path.glob("*.wav")) == ["0.wav", "3.wav", "4.wav"]
 
 
 # ---- system audio ----
@@ -393,7 +395,10 @@ def test_hokkien_and_mixed_language_rules():
 
 def test_romanization_rule_only_when_on():
     on = gc.build_system_prompt("auto", "casual", romanize=True)
-    assert "Pinyin" in on and "Pe̍h-ōe-jī" in on and "(Wǒmen" in on
+    assert "Pinyin" in on and "(Wǒmen" in on
+    # tone-marked Hokkien romanization belongs to the Chinese-character mode, not to the chat spelling
+    assert "Pe̍h-ōe-jī with tone marks" in gc.romanize_rule("nan")
+    assert not any("Pe̍h-ōe-jī" in gc.build_system_prompt(x, "casual", romanize=True) for x in ("auto", "nan_mdn"))
     assert "Pinyin" not in gc.build_system_prompt("auto", "casual")
     assert "Pinyin" in transcriber.turns_prompt("zh", romanize=True)
     assert "Pinyin" in transcriber.check_prompt(romanize=True) and "Pinyin" not in transcriber.check_prompt()
@@ -467,13 +472,27 @@ def test_dictation_writes_exact_words_first():
     assert "thau ke (boss)" in gc.build_system_prompt("auto", "casual")
 
 
-def test_full_medan_vocabulary_only_in_medan_mode():
-    medan = gc.build_system_prompt("nan_mdn", "casual")
-    assert "ciak liau boe" in medan and "be = buy / sell / cannot" in medan
-    assert "ciak liau boe" not in gc.build_system_prompt("auto", "casual")   # auto keeps the short list
-    assert "ciak liau boe" in meetings.summary_prompt(language="nan_mdn")
-    assert "ciak liau boe" in gc.build_command_prompt("casual", [], "nan_mdn")
-    assert "lan (we)" not in medan and "simi (" not in medan                # not Medan usage (lan is vulgar)
+def test_automatic_language_knows_as_much_hokkien_as_medan_mode():
+    from ucap import hokkien
+    for lang in ("auto", "nan_mdn"):
+        for p in (gc.build_system_prompt(lang, "casual"), transcriber.check_prompt(lang), transcriber.turns_prompt(lang)):
+            assert hokkien.RULE in p and hokkien.WORD_LIST in p
+        for p in (gc.build_command_prompt("casual", [], lang), meetings.summary_prompt(language=lang), meetings.qa_prompt(lang)):
+            assert hokkien.WORD_LIST in p
+    assert not any("cekoe" in gc.build_system_prompt(x, "casual") for x in ("id", "en", "zh", "ms"))
+    assert "cekoe" not in meetings.qa_prompt("id")
+
+
+def test_medan_word_list_is_clean():
+    import re
+    from ucap import hokkien
+    assert sum(words.count("(") for words in hokkien.WORDS.values()) > 500
+    assert hokkien.WORD_LIST.isascii()                             # chat spelling: no tone marks, no hanzi
+    for topic, words in hokkien.WORDS.items():                      # every word has a meaning, brackets are balanced
+        assert re.fullmatch(r"(?:[^()]+ \([^()]+\)(?:, |$))+", words), topic
+    listed = set(re.findall(r"[a-z]+", re.sub(r"\([^()]*\)", "", " ".join(hokkien.WORDS.values()).lower())))
+    assert not listed & {"lan", "lanciau", "chibai", "cibai", "simi"}   # swear words, or not Medan usage
+    assert {"ciak", "hamik", "cumik", "talok", "tongkim", "macai", "emcai", "boe", "boi", "mia"} <= listed
 
 
 # ---- meeting notes readability ----
@@ -572,21 +591,73 @@ def test_accuracy_test_uses_own_corrections_and_no_fallback_model(tmp_path, monk
     history = [{"time": "2026-12-01 10:05:04", "text": "yang kedua"}, {"time": "2026-12-01 10:00:03", "text": "pertama"}]
     assert [f.stem[-6:] for f in c.files()] == ["101000", "100500", "100000"]
     assert [c.heard_then(f, history) for f in c.files()] == ["", "yang kedua", "pertama"]
+    assert [c.recording_of(h).stem[-6:] for h in history] == ["100500", "100000"]
+    assert c.recording_of({"time": "2026-12-01 12:00:00", "text": "tanpa rekaman"}) is None
+    c.save(c.files()[0], "salah simpan")
+    c.save(c.files()[0], "  ")                                      # emptied: the correction is taken back
     c.save(c.files()[1], "yang kedua")
     c.save(c.files()[2], "yang pertama")
     again = accuracy.Corrections(tmp_path, tmp_path / "accuracy.json")
     assert [t for _, t in again.corrected()] == ["yang kedua", "yang pertama"]
 
-    def transcribe(wav, pool, model, prompt, chain):
-        assert chain == ()
+    def transcribe(wav, pool, model, prompt, chain, examples):
+        assert chain == () and examples == []
         if model == "rusak":
             raise UcapError("busy")
         return {"text": "<heard>x</heard><text>yang kedua</text>"}
 
     monkeypatch.setattr(gc, "transcribe", transcribe)
-    rows = accuracy.compare(None, ["rusak", "bagus"], again.corrected(), "id", [])
+    rows = accuracy.compare(None, ["rusak", "bagus"], again, "id", [])
     assert [(r["model"], r["wrong"]) for r in rows] == [("bagus", 0.25), ("rusak", None)]
-    assert accuracy.compare(None, ["bagus"], again.corrected(), "id", [], cancelled=lambda: True) == []
+    assert accuracy.compare(None, ["bagus"], again, "id", [], cancelled=lambda: True) == []
+
+
+def _recordings(folder, n, seconds=2.0):
+    import numpy as np
+    from ucap.audio import to_wav
+    noise = (np.random.default_rng(0).standard_normal(int(16000 * seconds)) * 2000).astype(np.int16)
+    for i in range(n):
+        (folder / f"20261201-1000{i:02d}.wav").write_bytes(to_wav(noise))
+
+
+def test_corrected_recordings_become_examples(tmp_path):
+    from ucap import accuracy
+    _recordings(tmp_path, 10)
+    c = accuracy.Corrections(tmp_path, tmp_path / "accuracy.json")
+    files = c.files()
+    for i, f in enumerate(files[:4]):
+        c.save(f, f"kalimat {i}", f"kalimat {i}")
+    assert c.examples() == []                                      # one to four examples can do harm
+    c.save(files[9], "wa ai khi lo", "bola kaki low")              # the oldest, but Ucap got it wrong
+    sounds = c.examples()
+    assert [t for *_, t in sounds] == ["wa ai khi lo", "kalimat 0", "kalimat 1", "kalimat 2", "kalimat 3"]
+    assert all(mime == "audio/mp3" and len(data) < 0.3 * files[0].stat().st_size for data, mime, _ in sounds)
+    assert "wa ai khi lo" not in [t for *_, t in c.examples(without=files[9])]   # a test must not see its answer
+    c.save(files[9], "wa ai khi lo ya")                            # edited later, the history is gone: still first
+    assert c.examples()[0][2] == "wa ai khi lo ya"
+    for f in files[4:9]:
+        c.save(f, "lagi", "lagi")
+    assert len(c.examples()) == accuracy.EXAMPLES
+
+
+def test_examples_stay_within_a_minute_and_survive_a_broken_file(tmp_path):
+    from ucap import accuracy
+    _recordings(tmp_path, 6, seconds=16.0)
+    c = accuracy.Corrections(tmp_path, tmp_path / "accuracy.json")
+    for f in c.files():
+        c.save(f, "teks")
+    assert len(c.examples()) == 3                                  # 3 x 16 s; a fourth would exceed 60 s
+    accuracy._sound.cache_clear()
+    c.files()[0].write_bytes(b"RIFF")
+    assert len(c.examples()) == 3
+
+
+def test_accuracy_file_of_the_first_version_still_works(tmp_path):
+    from ucap import accuracy
+    _recordings(tmp_path, 1)
+    (tmp_path / "accuracy.json").write_text('{"20261201-100000.wav": "halo semua"}', encoding="utf-8")
+    c = accuracy.Corrections(tmp_path, tmp_path / "accuracy.json")
+    assert [t for _, t in c.corrected()] == ["halo semua"]
 
 
 def test_accuracy_test_waits_for_a_minute_limit_but_not_for_a_daily_one(tmp_path, monkeypatch):
@@ -616,6 +687,9 @@ def test_correction_replaces_the_draft_unless_it_looks_invented():
     assert ok("Saya mau ke gudang besok", "Saya mau ke gudang besok pagi", "id")
     assert not ok("Saya mau ke gudang besok", "Terima kasih sudah menonton", "id")
     assert ok("Bola kaki low", "Wa ai khi lo", "nan")            # drafts of Hokkien are usually wrong
+    mixed = ("Bola kaki low, besok saja", "Wa ai khi lo, besok saja ya, soalnya hujan deras")
+    assert ok(*mixed, "id, nan") and not ok(*mixed, "id")          # also when most words are Indonesian
+    assert [transcriber.short_lang(x) for x in ("id, nan", "cmn-Hans-CN", ["nan", "id"], None)] == ["id", "zh", "nan", ""]
     assert not ok("Bola", "", "nan") and ok("我们开会", "我们开会。(Wǒmen kāihuì.)", "zh")
 
 

@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
-from . import __version__, audio, gemini_client, i18n, inserter, meetings, storage, updater
+from . import __version__, accuracy, audio, gemini_client, i18n, inserter, meetings, storage, updater
 from .commands import split_send
 from .errors import UcapError
 from .hotkey import HotkeyListener, HotkeyMachine, combos_conflict, format_combo
@@ -294,15 +294,17 @@ class UcapApp:
 
     def _process(self, job, model, available, refocus):
         try:
-            instruction = gemini_client.USER_INSTRUCTION
+            instruction, examples = gemini_client.USER_INSTRUCTION, ()
             if job.get("command"):
                 inserter.wait_keys_released()
                 selected = inserter.copy_selection(inserter.WinClipboard(), inserter.send_ctrl_c)
                 if not selected:
                     raise UcapError("no_selection")
                 instruction = gemini_client.command_instruction(selected)
+            else:
+                examples = accuracy.Corrections().examples()
             r = gemini_client.transcribe(job["wav"], self.pool, model, job["prompt"], available,
-                                         instruction=instruction)
+                                         instruction=instruction, examples=examples)
             text = expand_snippets(clean_output(r["text"]), job["snippets"])
             send = False
             if job.get("voice_send") and not job.get("command"):
@@ -566,11 +568,12 @@ class UcapApp:
         `history` = earlier (question, answer) pairs of this chat."""
         notes = [only] if only else list(self.meetings.items)
         model, available = self.settings["meeting_model"], list(self.settings["model_list"])
+        prompt = meetings.qa_prompt(self.settings["language"])
 
         def work():
             try:
                 context = meetings.build_context(notes, " ".join([*(q for q, _ in history[-2:]), question]))
-                r = gemini_client.generate(self.pool, model, meetings.qa_prompt(),
+                r = gemini_client.generate(self.pool, model, prompt,
                                            [f"{context}\n\n{meetings.chat_so_far(list(history))}# Question\n{question}"],
                                            available, timeout_ms=120_000, budget_s=180.0,
                                            chain=gemini_client.MEETING_CHAIN)

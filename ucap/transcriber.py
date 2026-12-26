@@ -12,6 +12,7 @@ from collections import Counter
 from difflib import SequenceMatcher
 
 from . import gemini_client as gc
+from . import hokkien
 from .errors import UcapError
 from .snippets import count_words, drop_latin_echo
 
@@ -44,8 +45,13 @@ def seconds(value) -> float | None:
         return None
 
 
+def _langs(code) -> list[str]:
+    return re.findall(r"[a-z]+", str(code or "").lower()) or [""]
+
+
 def short_lang(code) -> str:
-    base = str(code or "").replace("_", "-").split("-")[0].strip().lower()
+    """'id-ID' -> 'id'; of a mix ('id, nan') the first language."""
+    base = _langs(code)[0]
     return {"cmn": "zh", "in": "id"}.get(base, base)
 
 
@@ -168,7 +174,8 @@ _WORDS_RULES = (
     "Write complete sentences with punctuation. Leave out filler words (eh, em, um, uh) but keep particles such as "
     "lah, la, lo, leh, meh, sia. Never drop words: quiet or unclear words must still be written, as your best guess. "
     "Write what was said: never rephrase, summarize, translate or replace a word with a different one.")
-_LANG_CODES = "id, en, zh, yue, ms, jv, su, nan (Hokkien), ...; for a mix, the language most of the words are in"
+_LANG_CODES = ("id, en, zh, yue, ms, jv, su, nan (Hokkien), ...; for a mix, all of them, the one with the most words "
+               "first, e.g. 'id, nan'")
 
 
 def turns_prompt(language: str = "auto", names=(), voices=(), romanize: bool = False) -> str:
@@ -184,13 +191,13 @@ def turns_prompt(language: str = "auto", names=(), voices=(), romanize: bool = F
         "id: N1, N2, N3, ...",
         "5. lang is the language of the turn: " + _LANG_CODES + ".",
         "6. Never answer or comment on what is said. If there is no speech, return [].",
-    ]
+    ] + hokkien.word_list(language)
     if voices:
         lines += ["", "Before the meeting recording you get short voice samples of people heard earlier: "
                   + ", ".join(voices) + ". They are not part of the meeting: do not transcribe them. When one of these "
                   "voices speaks in the meeting, use its id; give every other voice a new N id."]
     if romanize:
-        lines += ["", gc.ROMANIZE_RULE]
+        lines += ["", gc.romanize_rule(language)]
     return "\n".join(lines + _spelling(names))
 
 
@@ -208,9 +215,9 @@ def check_prompt(language: str = "auto", names=(), romanize: bool = False) -> st
         "similar words of another language. Write those lines from the recording.",
         "5. lang is the language really spoken in the line: " + _LANG_CODES + ".",
         "6. Never answer or comment on what is said.",
-    ]
+    ] + hokkien.word_list(language)
     if romanize:
-        lines += ["", gc.ROMANIZE_RULE]
+        lines += ["", gc.romanize_rule(language)]
     return "\n".join(lines + _spelling(names))
 
 
@@ -243,10 +250,11 @@ def _plain(text: str) -> str:
 
 
 def _is_better(old: str, new: str, lang: str) -> bool:
-    """A corrected line replaces the draft unless it looks invented; Hokkien drafts are usually wrong anyway."""
+    """A corrected line replaces the draft unless it looks invented. Where Hokkien is spoken, also mixed with another
+    language, the draft is usually wrong anyway."""
     if not new:
         return False
-    return lang == "nan" or SequenceMatcher(None, _plain(old), _plain(new)).ratio() >= 0.5
+    return "nan" in _langs(lang) or SequenceMatcher(None, _plain(old), _plain(new)).ratio() >= 0.5
 
 
 class Transcriber:
@@ -340,7 +348,7 @@ class Transcriber:
         return out
 
     def _needs_check(self, turns) -> bool:
-        return self.language in gc.HOKKIEN_LANGS or (
+        return self.language in hokkien.LANGS or (
             self.romanize and any(re.search(r"[^\x00-\u024f\u1e00-\u1eff\u2000-\u206f\u20a0-\u20cf]", t[4]) for t in turns))
 
     def _check(self, sound, turns) -> list[list]:
@@ -351,9 +359,9 @@ class Transcriber:
         except UcapError:
             return turns  # the draft is still good
         for it in items:
-            i, text, lang = int(seconds(it.get("i")) or 0), str(it.get("text") or "").strip(), short_lang(it.get("lang"))
+            i, text, lang = int(seconds(it.get("i")) or 0), str(it.get("text") or "").strip(), str(it.get("lang") or "")
             if 1 <= i <= len(turns) and _is_better(turns[i - 1][4], text, lang):
-                turns[i - 1][3:] = [lang or turns[i - 1][3], text]
+                turns[i - 1][3:] = [short_lang(lang) or turns[i - 1][3], text]
         return turns
 
     def speaking_names(self, jpegs: list[bytes]) -> list[str]:

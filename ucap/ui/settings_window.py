@@ -1003,15 +1003,18 @@ class SettingsWindow(QWidget):
         btns.addWidget(_button(self.t("add_dict"), slot=add_dict))
         btns.addWidget(_button(self.t("remove"), slot=remove))
         btns.addWidget(_button(self.t("clear_all"), slot=clear))
-        btns.addWidget(_button(self.t("acc_open"), slot=self._accuracy))
+        btns.addWidget(_button(self.t("acc_open"), slot=lambda: self._accuracy(current())))
         lay.addLayout(btns)
         lay.addWidget(table, 1)
         table.doubleClicked.connect(lambda _: copy())
         self.refresh_history()
 
-    def _accuracy(self):
+    def _accuracy(self, entry=None):
         from .dialogs import AccuracyDialog
-        AccuracyDialog(self).exec()
+        d = AccuracyDialog(self, entry)
+        if entry and d.file and d.file != d.data.recording_of(entry):  # or a wrong sentence would be taught
+            QMessageBox.information(self, "Ucap", self.t("acc_no_recording"))
+        d.exec()
 
     def refresh_history(self):
         _fill(self.hist_table, [(e["time"], e["app"],

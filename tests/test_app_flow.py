@@ -24,8 +24,8 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(inserter, "send_enter", lambda: a.log.append("enter") or True)
     monkeypatch.setattr(inserter, "copy_selection", lambda *x, **k: a.seen["selection"])
 
-    def transcribe(wav, pool, model, prompt, available, instruction="", **k):
-        a.seen["instruction"] = instruction
+    def transcribe(wav, pool, model, prompt, available, instruction="", examples=()):
+        a.seen.update(instruction=instruction, examples=examples)
         return {"text": a.seen["reply"], "model": "m", "label": "A", "switched": False}
 
     monkeypatch.setattr(gemini_client, "transcribe", transcribe)
@@ -209,6 +209,58 @@ def test_state_line_offers_to_continue_only_when_that_can_work(app, meeting):
     meeting.update(failed=[], summary="")
     win._meet_show("notes")
     assert win.meet_info.text() == app.t("meet_state_no_notes") and not win.meet_fix.isHidden()
+
+
+def test_dictation_learns_from_corrections_but_commands_do_not(app):
+    import numpy as np
+    from ucap import accuracy, audio, storage
+    app._process(JOB, "m", [], False)
+    assert app.seen["examples"] == []
+    data = accuracy.Corrections()
+    for i in range(accuracy.NEEDED):
+        f = storage.audio_dir() / f"20261201-10000{i}.wav"
+        f.write_bytes(audio.to_wav(np.ones(16000, np.int16)))
+        data.save(f, f"wa ai khi lo {i}")
+    app._process(JOB, "m", [], False)
+    assert sorted(t for *_, t in app.seen["examples"]) == [f"wa ai khi lo {i}" for i in range(accuracy.NEEDED)]
+    app._process({**JOB, "command": True}, "m", [], False)
+    assert app.seen["examples"] == ()
+
+
+def test_correcting_starts_at_the_chosen_history_entry(app, monkeypatch):
+    from ucap import accuracy, player, storage
+    from ucap.ui.dialogs import AccuracyDialog
+    monkeypatch.setattr(player, "play", lambda *a: True)
+    for name in ("20261201-100000", "20261201-101000", "20261201-102000"):
+        (storage.audio_dir() / f"{name}.wav").write_bytes(b"RIFF")
+    app.history.items = [{"time": "2026-12-01 10:10:03", "app": "", "text": "bola kaki low"}]
+    d = AccuracyDialog(app.win, app.history.items[0])
+    assert d.file.stem == "20261201-101000" and d.text.toPlainText() == "bola kaki low"
+    d.text.setPlainText("wa ai khi lo")
+    d._save()
+    assert d.file.stem == "20261201-102000"                 # then the newest one not corrected yet
+    d = AccuracyDialog(app.win, app.history.items[0])
+    assert d.text.toPlainText() == "wa ai khi lo"           # an earlier correction can be changed ...
+    assert accuracy.Corrections().items["20261201-101000.wav"]["wrong"] == 4
+    d.text.setPlainText("")
+    d._save()
+    assert not accuracy.Corrections().items                 # ... or taken back
+
+
+def test_correcting_a_dictation_without_recording_says_so(app, monkeypatch):
+    from ucap import storage
+    from ucap.ui import dialogs, settings_window
+    said, opened = [], []
+    monkeypatch.setattr(settings_window.QMessageBox, "information", lambda *a: said.append(a[-1]))
+    monkeypatch.setattr(dialogs.AccuracyDialog, "exec", lambda d: opened.append(d.file and d.file.stem))
+    old, new = ({"time": f"2026-12-01 10:0{m}:03", "app": "", "text": "halo"} for m in (0, 5))
+    app.win._accuracy(old)                                  # no recordings at all: the dialog itself explains that
+    (storage.audio_dir() / "20261201-100500.wav").write_bytes(b"RIFF")
+    app.win._accuracy(new)
+    app.win._accuracy(None)
+    assert not said
+    app.win._accuracy(old)
+    assert said == [app.t("acc_no_recording")] and opened == [None] + ["20261201-100500"] * 3
 
 
 def test_accuracy_dialog_measures_and_switches_the_model(app, monkeypatch):

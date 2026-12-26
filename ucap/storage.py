@@ -218,8 +218,11 @@ def audio_dir() -> Path:
 
 
 def prune_audio(folder: Path | None = None, limit: int = AUDIO_KEEP) -> None:
-    """Delete the oldest .wav files beyond `limit` so kept recordings do not grow forever."""
-    files = sorted((folder or audio_dir()).glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+    """Delete the oldest .wav files beyond `limit` so kept recordings do not grow forever. Recordings the user
+    corrected stay: Ucap learns from them (see accuracy.py)."""
+    keep = _read_json(data_dir() / "accuracy.json", {})
+    files = sorted((f for f in (folder or audio_dir()).glob("*.wav") if f.name not in keep),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
     for f in files[limit:]:
         try:
             f.unlink()

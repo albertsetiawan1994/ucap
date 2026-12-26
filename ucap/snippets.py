@@ -19,10 +19,13 @@ _NO_SPACE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u
 _ROMANIZED = re.compile(r"([^\x00-\u024f\u1e00-\u1eff\s][.!?,;:]?)\s*\([^()]*\)")
 
 
+def split_words(text: str) -> list[str]:
+    """Words without punctuation; Chinese/Japanese/Thai per character (shortcut: Thai is over-counted)."""
+    return _WORD.findall(_NO_SPACE.sub(lambda m: f" {m.group(0)} ", _ROMANIZED.sub(r"\1 ", text or "")))
+
+
 def count_words(text: str) -> int:
-    """Words for the statistics; Chinese/Japanese/Thai count per character (shortcut: Thai is over-counted)."""
-    text = _ROMANIZED.sub(r"\1 ", text or "")
-    return len(_NO_SPACE.findall(text)) + len(_WORD.findall(_NO_SPACE.sub(" ", text)))
+    return len(split_words(text))
 
 
 def clean_output(text: str) -> str:

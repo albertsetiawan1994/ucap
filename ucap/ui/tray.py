@@ -28,10 +28,7 @@ class Tray:
         retry = self.menu.addAction(t("tray_retry"), self.app.retry_last)
         retry.setEnabled(self.app.last_job is not None)
         self.menu.addAction(t("tray_paste_last"), self.app.paste_last).setEnabled(bool(self.app.history.items))
-        rec = self.app.meet is not None and self.app.meet.state == "recording"
-        idle = self.app.meet is None or self.app.meet.state in ("recording", "done")
-        self.menu.addAction(t("tray_meeting_stop" if rec else "tray_meeting_start"),
-                            self.app.meeting_toggle).setEnabled(idle)
+        self.menu.addAction(t("tray_meeting_stop" if self.app.meet else "tray_meeting_start"), self.app.meeting_toggle)
         if self.app.update_info:
             self.menu.addAction(t("tray_update", version=self.app.update_info["version"]), self.app.open_update)
         self.menu.addSeparator()
@@ -48,7 +45,7 @@ class Tray:
         self.tray.hide()
 
     def set_recording(self, on: bool):
-        self.tray.setIcon(self.icon_rec if on else self.icon_idle)
+        self.tray.setIcon(self.icon_rec if on or self.app.meet else self.icon_idle)  # a meeting may still run
 
     def set_meeting(self, on: bool):
         self.tray.setToolTip(f"Ucap {__version__}" + (" - rapat" if on else ""))

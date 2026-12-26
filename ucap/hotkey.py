@@ -25,6 +25,14 @@ def parse_combo(text: str) -> frozenset[str]:
     return keys or frozenset({"ctrl", "windows"})
 
 
+_MODIFIERS = {"ctrl", "shift", "alt", "windows"}
+
+
+def is_modifiers_only(combo: str) -> bool:
+    """Ctrl+Shift and the like are part of many other shortcuts, so they cannot be a one-shot hotkey."""
+    return parse_combo(combo) <= _MODIFIERS
+
+
 def combos_conflict(a: str, b: str) -> bool:
     """True when pressing one combo also presses the other (same keys, or one inside the other)."""
     pa, pb = parse_combo(a), parse_combo(b)
@@ -120,6 +128,7 @@ class HotkeyListener:
         self._hook = None
         self._esc = None
         self._extra: dict[str, object] = {}  # name -> add_hotkey handle
+        self._fired: set[str] = set()  # one-shot hotkeys that already ran and are still held down
 
     def start(self) -> None:
         import keyboard
@@ -135,14 +144,20 @@ class HotkeyListener:
         self.set_esc_capture(False)
 
     def set_extra(self, name: str, combo: str | None, callback) -> None:
-        """One-shot hotkey (fires on press, no hold logic), replaced by name."""
+        """One-shot hotkey (fires once per press, no hold logic), replaced by name."""
         import keyboard
         old = self._extra.pop(name, None)
+
+        def once():
+            if name not in self._fired:  # Windows repeats the key while it is held down
+                self._fired.add(name)
+                callback()
+
         try:
             if old is not None:
                 keyboard.remove_hotkey(old)
             if combo:
-                self._extra[name] = keyboard.add_hotkey(combo, callback)
+                self._extra[name] = keyboard.add_hotkey(combo, once)
         except Exception:
             pass
 
@@ -162,6 +177,8 @@ class HotkeyListener:
         # scan code 0 = synthetic event (our own Start-menu mask key); physical keys always have one
         if not e.scan_code or not e.name:
             return
+        if e.event_type == "up":
+            self._fired.clear()
         for m in self.machines:
             if e.event_type == "down":
                 was = m._combo_down

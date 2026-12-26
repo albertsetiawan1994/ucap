@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import APP_NAME
 from .gemini_client import DEFAULT_MODEL, RETIRED_MODELS
+from .hotkey import is_modifiers_only
 from .styles import DEFAULT_APP_STYLES
 
 KEYRING_SERVICE = "Ucap"
@@ -39,6 +40,10 @@ DEFAULT_SETTINGS = {
     "sound_cues": True,
     "keep_audio": False,
     "meeting_screen_speakers": True,  # screenshots of the meeting window name the speakers
+    "meeting_keep_audio": True,  # keep a meeting's sound for meetings.AUDIO_DAYS, to replay or process it again
+    "meeting_model": "",  # model for checking transcripts, notes and questions; "" = strongest free one available
+    "my_name": "",  # how the user is called in meeting transcripts and notes
+    "remember_voices": False,  # opt-in: keep a short voice clip of people the user names, to recognise them later
     "meeting_system_audio": True,  # meetings also record what the speakers play (online meeting participants)
     "ui_lang": "id",  # id | en
 }
@@ -59,6 +64,7 @@ def _read_json(path: Path, default):
 
 
 def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)  # atomic, so a crash never leaves half a file
@@ -67,6 +73,7 @@ def _write_json(path: Path, data) -> None:
 class Settings(dict):
     def __init__(self, path: Path | None = None):
         self.path = path or data_dir() / "settings.json"
+        self.reset_hotkeys: list[str] = []  # one-shot hotkeys that fired inside other shortcuts
         loaded = _read_json(self.path, {})
         merged = {k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
                   for k, v in DEFAULT_SETTINGS.items()}
@@ -75,6 +82,10 @@ class Settings(dict):
         merged.pop("api_key", None)  # never kept in a plain file
         if merged["model"] in RETIRED_MODELS or not merged["model"]:
             merged["model"] = DEFAULT_MODEL
+        for key in ("paste_hotkey", "meeting_hotkey"):
+            if is_modifiers_only(merged[key]):  # e.g. Ctrl+Shift started recordings on every Ctrl+Shift+T
+                merged[key] = DEFAULT_SETTINGS[key]
+                self.reset_hotkeys.append(key)
         super().__init__(merged)
 
     def save(self) -> None:
@@ -162,7 +173,8 @@ class Stats:
 
 # Settings that move between PCs; API keys and the cached model list never leave Credential Manager / this PC.
 EXPORT_KEYS = ("hotkey", "command_hotkey", "paste_hotkey", "meeting_hotkey", "voice_send", "use_window_title", "romanize", "language", "model", "dictionary",
-               "snippets", "app_styles", "default_style", "sound_cues", "ui_lang")
+               "snippets", "app_styles", "default_style", "sound_cues", "ui_lang", "meeting_system_audio",
+               "meeting_screen_speakers", "meeting_keep_audio", "meeting_model", "my_name")
 
 
 def export_settings(settings: dict) -> dict:
@@ -174,6 +186,8 @@ def _valid(key: str, value) -> bool:
         return False
     if key == "model":
         return bool(value.strip()) and value not in RETIRED_MODELS
+    if key in ("paste_hotkey", "meeting_hotkey"):
+        return not is_modifiers_only(value)
     if key == "dictionary":
         return all(isinstance(x, str) for x in value)
     if key == "snippets":

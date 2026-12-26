@@ -1,8 +1,11 @@
 from datetime import date
 from types import SimpleNamespace
 
+import pytest
+
 from ucap import gemini_client as gc
-from ucap import meetings, storage
+from ucap import meetings, storage, transcriber
+from ucap.errors import UcapError
 from ucap.commands import split_send
 from ucap.hotkey import HotkeyListener, HotkeyMachine
 from ucap.styles import style_for_app
@@ -85,30 +88,113 @@ def test_generate_passes_text_contents_and_custom_timeout():
 
 
 # ---- meetings ----
+OLD = [{"id": "a", "title": "Anggaran", "started": "2026-11-01", "secs": 60, "summary": "bahas biaya",
+        "transcript": "x" * 50},
+       {"id": "b", "title": "Desain", "started": "2026-11-02", "secs": 60, "summary": "bahas logo",
+        "transcript": "Pak Budi setuju logo biru " + "y" * 50}]                 # records made before version 1.4
+
+
+def new_meeting(**fields):
+    return {"id": "c0ffee01", "title": "Gudang", "started": "2026-12-02 09:00", "secs": 600, "summary": "",
+            "status": "done", "people": [], "names": {}, "guessed": [], "failed": [], "upto": 600.0, "models": [],
+            "turns": [[5.0, 65.0, "S1", "id", "Harga naik dua belas persen."],
+                      [66.0, 90.0, "S2", "nan", "Wa bo ai."], [400.0, 420.0, "ME", "id", "Baik."]], **fields}
+
+
 def test_meeting_store_roundtrip(tmp_path):
     ms = meetings.MeetingStore(tmp_path / "m.json")
-    m = ms.add("Sprint", "2026-11-24 10:00", 600, "teks", "# Sprint\nisi")
-    assert meetings.MeetingStore(tmp_path / "m.json").items[0]["id"] == m["id"]
+    m = ms.new(["Budi"])
+    (ms.folder(m["id"])).mkdir(parents=True)
+    again = meetings.MeetingStore(tmp_path / "m.json")
+    assert again.items[0]["people"] == ["Budi"] and [x["id"] for x in again.mark_interrupted()] == [m["id"]]
+    assert again.items[0]["status"] == "incomplete" and again.mark_interrupted() == []
     ms.remove(m["id"])
-    assert ms.items == []
+    assert ms.items == [] and not ms.folder(m["id"]).exists()
+    for bad in ("..", "a/b", ""):
+        with pytest.raises(ValueError):
+            ms.folder(bad)                                       # an id can never point outside the folder
+
+
+def test_old_audio_is_deleted_but_never_of_an_unfinished_meeting(tmp_path):
+    import os
+    ms = meetings.MeetingStore(tmp_path / "m.json")
+    done, fresh, unfinished = ms.new(), ms.new(), ms.new()
+    for m, status, age in ((done, "done", 15), (fresh, "done", 13), (unfinished, "incomplete", 90)):
+        m["status"] = status
+        f = ms.folder(m["id"]) / "audio.mp3"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"x")
+        os.utime(f, (f.stat().st_mtime - age * 86400,) * 2)
+    ms.prune_audio()
+    assert [ms.folder(m["id"]).exists() for m in (done, fresh, unfinished)] == [False, True, True]
 
 
 def test_parse_title():
     assert meetings.parse_title("# Rapat Q4\n\n- a") == "Rapat Q4"
-    assert meetings.parse_title("") == "Rapat"
+    assert meetings.title_of({"title": "", "started": "2026-12-01 10:00"}) == "Rapat 2026-12-01 10:00"
+
+
+def test_transcript_shows_speaker_time_language_and_gaps():
+    text = meetings.transcript_text(new_meeting(names={"S1": "Budi"}, failed=[[500.0, 600.0]]))
+    assert "[00:05] Budi (Indonesia): Harga naik" in text and "[01:06] Pembicara 2 (Hokkien): Wa bo ai." in text
+    assert "[01:30-06:40] tidak ada ucapan" in text and "[08:20-10:00] belum ditranskripsi" in text
+    assert "[06:40] Anda (Indonesia): Baik." in text
+    assert "[06:40] You (Indonesian)" in meetings.transcript_text(new_meeting(), "en")
+    assert meetings.language_shares(new_meeting()) == "Indonesia 77%, Hokkien 23%"
+    assert meetings.transcript_text(OLD[0]) == "x" * 50
+
+
+def test_naming_a_speaker_also_corrects_the_notes():
+    m = new_meeting(summary="Pembicara 2 menolak. Pembicara 21 diam. **Pembicara 2** - kirim data", guessed=["S2"])
+    meetings.rename_speakers(m, {"S2": " Bu Sari ", "S1": ""})
+    assert m["summary"] == "Bu Sari menolak. Pembicara 21 diam. **Bu Sari** - kirim data"
+    assert m["names"] == {"S2": "Bu Sari"} and m["guessed"] == []
+    meetings.rename_speakers(m, {"S2": ""})
+    assert "**Pembicara 2** - kirim data" in m["summary"] and m["names"] == {}
 
 
 def test_context_prefers_relevant_transcripts_within_budget():
-    ms = [{"id": "a", "title": "Anggaran", "started": "2026-11-01", "summary": "bahas biaya", "transcript": "x" * 50},
-          {"id": "b", "title": "Desain", "started": "2026-11-02", "summary": "bahas logo",
-           "transcript": "Pak Budi setuju logo biru " + "y" * 50}]
-    ctx = meetings.build_context(ms, "siapa yang setuju logo biru?", budget=170)
-    assert "bahas biaya" in ctx and "bahas logo" in ctx          # summaries always included
+    ctx = meetings.build_context(OLD, "siapa yang setuju logo biru?", budget=200)
+    assert "bahas biaya" in ctx and "bahas logo" in ctx          # notes always included
     assert "Pak Budi setuju" in ctx and "x" * 50 not in ctx      # budget keeps only the relevant transcript
+    many = [new_meeting(id=f"{i:08x}", summary="n" * 900, started=f"2026-01-{i + 1:02d}") for i in range(30)]
+    ctx = meetings.build_context(many, "apa?", budget=10_000)
+    assert len(ctx) < 13_000 and all(m["id"] in ctx for m in many)           # bounded, yet every meeting is mentioned
+    assert ctx.count("n" * 900) == 5 and ctx.index("2026-01-30") < ctx.index("2026-01-01")
+    ctx = meetings.build_context(OLD, "who approved it?")        # no shared word: transcripts are still sent
+    assert "Pak Budi setuju" in ctx and "x" * 50 in ctx
+    assert ctx.index("Transcript of #b") < ctx.index("Transcript of #a")     # newest first
+
+
+def test_questions_know_today_and_the_chat_so_far():
+    import time
+    assert time.strftime("%Y-%m-%d") in meetings.qa_prompt()
+    assert meetings.chat_so_far([]) == ""
+    past = meetings.chat_so_far([(f"q{i}", f"a{i}") for i in range(9)])
+    assert "Q: q8\nA: a8" in past and "q2" not in past           # the last six
+
+
+def test_sources_become_links():
+    items = [new_meeting(title="Harga [final]")]
+    out = meetings.link_sources("Naik 12% [#c0ffee01 1:02:05]. Setuju [#c0ffee01]. Palsu [#deadbeef 00:01].", items)
+    assert out == "Naik 12% ([Harga final, 1:02:05](m:c0ffee01:3725)). Setuju ([Harga final](m:c0ffee01:)). Palsu ."
+    assert meetings.link_sources("Naik [#c0ffee01 1:02:05].", items, items[0]) == "Naik ([1:02:05](m:c0ffee01:3725))."
+    assert meetings.link_times("- a [12:34]\n- b [x](t:1)") == "- a [12:34](t:754)\n- b [x](t:1)"
+
+
+def test_notes_request_carries_earlier_promises_but_not_ai_suggestions():
+    before = new_meeting(id="aaaa0001", started="2026-12-01 09:00", title="Gudang I",
+                         summary="# Gudang I\n## Tindak lanjut\n- **Budi** - kirim harga [01:00]\n"
+                                 "## Saran tindak lanjut (AI)\n- Saran: cek stok")
+    later = new_meeting(id="aaaa0003", started="2026-12-09 09:00", title="Nanti", summary="rahasia nanti")
+    text = meetings.notes_request(new_meeting(people=["Budi"]), [later, new_meeting(), before])
+    assert "kirim harga" in text and "Gudang I (2026-12-01 09:00)" in text and "People expected: Budi" in text
+    assert "Saran: cek stok" not in text and "rahasia nanti" not in text
+    assert "Harga naik dua belas persen" in text and "Hokkien 23%" in text
 
 
 def test_prompts_mention_language_and_dictionary():
-    assert "Budi" in meetings.transcribe_prompt("id", ["Budi"])
+    assert "- Budi" in transcriber.turns_prompt("id", ["Budi"]) and "- Budi" in transcriber.check_prompt("id", ["Budi"])
     assert "action items" in meetings.summary_prompt().lower()
     assert "not in the notes" in meetings.qa_prompt().lower()
 
@@ -175,16 +261,36 @@ def test_prune_audio_keeps_newest(tmp_path):
 
 
 # ---- system audio ----
-def test_resample_and_mix():
+def _rms(x):
+    import numpy as np
+    return float(np.sqrt((x.astype(float) ** 2).mean()))
+
+
+def test_resampling_keeps_speech_and_does_not_fold_high_sounds_into_it():
     import numpy as np
     from ucap import audio
-    stereo = np.tile(np.array([[1000, 3000]], dtype=np.int16), (48000, 1))      # 1 s, 48 kHz
-    out = audio.resample_mono16k(stereo, 48000)
-    assert out.dtype == np.int16 and abs(out.size - 16000) <= 1 and set(out.tolist()) == {2000}
-    a, b = np.full(10, 30000, np.int16), np.full(4, 30000, np.int16)
-    m = audio.mix(a, b)
-    assert m.size == 10 and m[0] == 32767 and m[9] == 30000                    # clipped, shorter one padded
-    assert audio.mix(a, np.zeros(0, np.int16)).tolist() == a.tolist()
+    t = np.arange(48000) / 48000
+    for freq, low, high in ((1000, 6900, 7200), (14000, 0, 50)):               # 14 kHz would come back as 10 kHz
+        x = (np.sin(2 * np.pi * freq * t) * 10000).astype(np.int16)
+        out = audio.Resampler(48000, 24000)(np.stack([x, x], axis=1))
+        assert abs(out.size - 24000) <= 1 and low <= _rms(out[500:-500]) <= high
+    x = (np.random.default_rng(0).standard_normal(44100) * 3000).astype(np.int16)
+    whole, stream = audio.Resampler(44100, 24000)(x), audio.Resampler(44100, 24000)
+    parts = np.concatenate([stream(x[i:i + 777]) for i in range(0, x.size, 777)])
+    assert np.array_equal(parts, whole[:parts.size]) and whole.size - parts.size <= 1      # no seams
+
+
+def test_quiet_microphone_is_raised_only_while_the_speakers_are_silent():
+    import numpy as np
+    from ucap import audio
+    rng, block = np.random.default_rng(0), 2400
+    noise = lambda level: (rng.standard_normal(block * 40) * level).astype(np.int16)  # noqa: E731
+    quiet, silence, loud = noise(300), np.zeros(block * 40, np.int16), noise(4000)
+    out, levels = audio.Mixer()(quiet, silence, block)
+    assert _rms(out[block * 5:]) > 5 * _rms(quiet) and levels.shape == (40, 2) and levels[:, 1].max() == 0
+    with_echo, _ = audio.Mixer()(noise(300), loud, block)
+    alone, _ = audio.Mixer()(silence, loud, block)
+    assert abs(_rms(with_echo[block * 5:]) - _rms(alone[block * 5:])) < 0.05 * _rms(alone[block * 5:])
 
 
 def test_last_days_fills_gaps(tmp_path):
@@ -236,27 +342,16 @@ def test_update_check():
 
 
 # ---- speakers / AI suggestions / meeting window ----
-def test_transcribe_prompt_names_speakers_from_cues():
-    p = meetings.transcribe_prompt("id", [], known_speakers=["Pak Budi", "Sari"], screenshots=True)
-    assert "silakan Pak Budi" in p and "Never guess a name" in p
-    assert "Pak Budi, Sari" in p and "active speaker" in p
-    q = meetings.transcribe_prompt("id")
-    assert "identified earlier" not in q and "Screenshots" not in q
-
-
-def test_extract_speakers():
-    text = "Pak Budi: Selamat pagi.\nSpeaker 2: Halo.\nSari: Oke.\nPak Budi: Lanjut.\nJadi kesimpulan kita hari ini adalah: lanjut"  # >4 words: a sentence, not a name
-    assert meetings.extract_speakers(text) == ["Pak Budi", "Sari"]
+def test_names_come_only_from_cues_and_samples_are_explained():
+    p = transcriber.names_prompt(["Pak Budi", "Sari"])
+    assert "silakan Pak Budi" in p and "no name is better than a wrong name" in p and "Pak Budi, Sari" in p
+    assert "S1, ME" in transcriber.turns_prompt("id", voices=["S1", "ME"])
+    assert "voice samples" not in transcriber.turns_prompt("id")
 
 
 def test_summary_prompt_has_participants_and_ai_suggestions():
     p = meetings.summary_prompt()
     assert "## Peserta" in p and "## Saran tindak lanjut (AI)" in p and "suggestion" in p.lower()
-
-
-def test_chunk_instruction_lists_screenshot_times():
-    assert "15s, 30s" in meetings.chunk_instruction([15, 30])
-    assert "Screenshots" not in meetings.chunk_instruction([])
 
 
 def test_pick_meeting_window():
@@ -300,7 +395,8 @@ def test_romanization_rule_only_when_on():
     on = gc.build_system_prompt("auto", "casual", romanize=True)
     assert "Pinyin" in on and "Pe̍h-ōe-jī" in on and "(Wǒmen" in on
     assert "Pinyin" not in gc.build_system_prompt("auto", "casual")
-    assert "Pinyin" in meetings.transcribe_prompt("zh", romanize=True)
+    assert "Pinyin" in transcriber.turns_prompt("zh", romanize=True)
+    assert "Pinyin" in transcriber.check_prompt(romanize=True) and "Pinyin" not in transcriber.check_prompt()
     assert "Pinyin" in meetings.summary_prompt(romanize=True) and "Pinyin" not in meetings.summary_prompt()
 
 
@@ -320,7 +416,7 @@ def test_medan_hokkien_is_latin_and_mixed():
     assert "Medan" in p and "Penang" in p and "Never write Chinese characters" in p
     assert "kamsia" in p and "Indonesian and English words keep" in p
     assert "Medan" in gc.build_system_prompt("auto", "casual")          # auto also writes Indonesian Hokkien in Latin
-    assert "Medan" in meetings.transcribe_prompt("nan_mdn")
+    assert "Medan" in transcriber.turns_prompt("nan_mdn") and "Medan" in transcriber.check_prompt("nan_mdn")
     from ucap.ui.settings_window import LANGS
     assert LANGS.index("nan_mdn") == LANGS.index("nan") + 1
 
@@ -343,7 +439,7 @@ def test_quiet_audio_is_boosted_but_loud_audio_untouched():
 def test_prompts_never_drop_words_and_keep_particles():
     p = gc.build_system_prompt("auto", "casual")
     assert "Never drop words" in p and "lah" in p and "best guess" in p
-    assert "Never drop words" in meetings.transcribe_prompt("auto")
+    assert "Never drop words" in transcriber.turns_prompt("auto")
 
 
 def test_hokkien_meaning_hint_in_edits_and_notes():
@@ -359,7 +455,7 @@ def test_hokkien_written_as_spoken_in_auto_and_medan():
     for lang in ("auto", "nan_mdn"):
         p = gc.build_system_prompt(lang, "formal")
         assert "exactly as they were said" in p and "'cai' is not 'cari'" in p and "not fillers" in p
-        assert "exactly as they were said" in meetings.transcribe_prompt(lang)
+        assert "exactly as they were said" in transcriber.check_prompt(lang)
     assert "exactly as they were said" not in gc.build_system_prompt("id", "casual")
 
 
@@ -367,7 +463,7 @@ def test_dictation_writes_exact_words_first():
     p = gc.build_system_prompt("en", "formal", ["Kubernetes"], code=True, romanize=True)
     assert p.endswith(gc.OUTPUT_FORMAT) and "<heard>" in gc.USER_INSTRUCTION
     assert "Never put a term from this list in place of a different word" in p
-    assert "never rephrase" in meetings.transcribe_prompt("id")
+    assert "never rephrase" in transcriber.turns_prompt("id")
     assert "thau ke (boss)" in gc.build_system_prompt("auto", "casual")
 
 
@@ -383,7 +479,8 @@ def test_full_medan_vocabulary_only_in_medan_mode():
 # ---- meeting notes readability ----
 def test_summary_prompt_headings_are_bare():
     p = meetings.summary_prompt()
-    for h in ("## Peserta", "## Ringkasan", "## Keputusan", "## Tindak lanjut", "## Saran tindak lanjut (AI)"):
+    for h in ("## Peserta", "## Ringkasan", "## Kelanjutan rapat sebelumnya", "## Pembahasan", "## Keputusan",
+              "## Tindak lanjut", "## Belum terjawab", "## Saran tindak lanjut (AI)"):
         assert h + "\n" in p + "\n", h                      # heading alone on its line: nothing for Gemini to copy
     assert "Never copy these instructions" in p
 
@@ -394,3 +491,215 @@ def test_clean_summary_strips_echoed_instructions():
     out = meetings.clean_summary(md)
     assert "## Ringkasan\nIsi." in out and "## Saran tindak lanjut (AI)\n- Saran: x" in out
     assert "3-6 sentences" not in out and meetings.clean_summary("## Tindak lanjut\n- a") == "## Tindak lanjut\n- a"
+
+
+# ---- refused answers, one-shot hotkeys, accuracy test ----
+def test_refused_answer_goes_to_the_next_model_instead_of_passing_for_silence():
+    asked = []
+
+    def factory(_):
+        def gen(**kw):
+            asked.append(kw["model"])
+            reason = "RECITATION" if len(asked) == 1 else "MAX_TOKENS" if len(asked) == 2 else "STOP"
+            return SimpleNamespace(text="separuh" if len(asked) < 3 else "utuh",
+                                   candidates=[SimpleNamespace(finish_reason=reason)])
+        return SimpleNamespace(models=SimpleNamespace(generate_content=gen))
+
+    r = gc.generate(_Pool(), "a", "S", ["q"], client_factory=factory, chain=("b", "c"))
+    assert r["text"] == "utuh" and asked == ["a", "b", "c"]
+    asked.clear()
+    with pytest.raises(UcapError) as err:
+        gc.generate(_Pool(), "a", "S", ["q"], client_factory=factory, chain=())
+    assert err.value.code == "refused"
+
+
+def test_denied_speech_model_does_not_disable_the_key():
+    class Denied(Exception):
+        code = 403
+
+    def factory(_):
+        def gen(**kw):
+            raise Denied("PERMISSION_DENIED")
+        return SimpleNamespace(models=SimpleNamespace(generate_content=gen))
+
+    pool, marked = _Pool(), []
+    pool.mark_invalid = marked.append
+    for blame in (False, True):
+        with pytest.raises(UcapError):
+            gc.generate(pool, "m", None, ["q"], client_factory=factory, chain=(), blame_key=blame)
+    assert marked == ["1"]
+
+
+def test_one_shot_hotkey_runs_once_per_press(monkeypatch):
+    import keyboard
+    bound = {}
+    monkeypatch.setattr(keyboard, "add_hotkey", lambda combo, cb: bound.setdefault("cb", cb))
+    ln, ran = HotkeyListener([]), []
+    ln.set_extra("meeting", "alt+shift+m", lambda: ran.append(1))
+    for _ in range(20):
+        bound["cb"]()                                            # Windows repeats a key that is held down
+    assert ran == [1]
+    ln._on_event(SimpleNamespace(scan_code=50, name="m", event_type="up"))
+    bound["cb"]()
+    assert ran == [1, 1]
+
+
+def test_bare_modifiers_are_no_one_shot_hotkey(tmp_path):
+    import json
+    from ucap.hotkey import is_modifiers_only
+    assert is_modifiers_only("ctrl+shift") and is_modifiers_only("left ctrl+alt") and not is_modifiers_only("ctrl+f9")
+    f = tmp_path / "s.json"
+    f.write_text(json.dumps({"meeting_hotkey": "ctrl+shift", "hotkey": "ctrl+windows"}), encoding="utf-8")
+    s = storage.Settings(f)
+    assert s["meeting_hotkey"] == "alt+shift+m" and s.reset_hotkeys == ["meeting_hotkey"]
+    assert s["hotkey"] == "ctrl+windows"                         # hold-to-talk may be modifiers only
+    assert storage.import_settings(s, {"meeting_hotkey": "ctrl+shift"}) == []
+
+
+def test_wrong_words():
+    from ucap.accuracy import wrong_words
+    assert wrong_words("Saya mau makan, ya.", "saya mau makan ya") == (0, 4)
+    assert wrong_words("wa ai khi lo", "wa ai kilo") == (2, 4)
+    assert wrong_words("我们开会。(Wǒmen kāihuì.)", "我们开灰") == (1, 4)
+    assert wrong_words("", "halo") == (1, 0) and wrong_words("halo", "") == (1, 1)
+
+
+def test_accuracy_test_uses_own_corrections_and_no_fallback_model(tmp_path, monkeypatch):
+    from ucap import accuracy
+    for name in ("20261201-100000", "20261201-100500", "20261201-101000"):
+        (tmp_path / f"{name}.wav").write_bytes(b"RIFF")
+    c = accuracy.Corrections(tmp_path, tmp_path / "accuracy.json")
+    history = [{"time": "2026-12-01 10:05:04", "text": "yang kedua"}, {"time": "2026-12-01 10:00:03", "text": "pertama"}]
+    assert [f.stem[-6:] for f in c.files()] == ["101000", "100500", "100000"]
+    assert [c.heard_then(f, history) for f in c.files()] == ["", "yang kedua", "pertama"]
+    c.save(c.files()[1], "yang kedua")
+    c.save(c.files()[2], "yang pertama")
+    again = accuracy.Corrections(tmp_path, tmp_path / "accuracy.json")
+    assert [t for _, t in again.corrected()] == ["yang kedua", "yang pertama"]
+
+    def transcribe(wav, pool, model, prompt, chain):
+        assert chain == ()
+        if model == "rusak":
+            raise UcapError("busy")
+        return {"text": "<heard>x</heard><text>yang kedua</text>"}
+
+    monkeypatch.setattr(gc, "transcribe", transcribe)
+    rows = accuracy.compare(None, ["rusak", "bagus"], again.corrected(), "id", [])
+    assert [(r["model"], r["wrong"]) for r in rows] == [("bagus", 0.25), ("rusak", None)]
+    assert accuracy.compare(None, ["bagus"], again.corrected(), "id", [], cancelled=lambda: True) == []
+
+
+def test_accuracy_test_waits_for_a_minute_limit_but_not_for_a_daily_one(tmp_path, monkeypatch):
+    from ucap import accuracy
+    file, slept, calls = tmp_path / "a.wav", [], []
+    file.write_bytes(b"RIFF")
+    clock = SimpleNamespace(time=lambda: 1000.0, monotonic=lambda: 0.0, sleep=slept.append)
+    monkeypatch.setattr(accuracy, "time", clock)
+
+    def transcribe(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise UcapError("quota")
+        return {"text": "halo"}
+
+    monkeypatch.setattr(gc, "transcribe", transcribe)
+    assert accuracy._hear(SimpleNamespace(earliest_reset=lambda: 1030.0), "m", "p", file) == ("halo", 0.0)
+    assert slept == [31.0]
+    calls.clear()
+    with pytest.raises(UcapError):
+        accuracy._hear(SimpleNamespace(earliest_reset=lambda: 50_000.0), "m", "p", file)
+    assert len(slept) == 1
+
+
+def test_correction_replaces_the_draft_unless_it_looks_invented():
+    ok = transcriber._is_better
+    assert ok("Saya mau ke gudang besok", "Saya mau ke gudang besok pagi", "id")
+    assert not ok("Saya mau ke gudang besok", "Terima kasih sudah menonton", "id")
+    assert ok("Bola kaki low", "Wa ai khi lo", "nan")            # drafts of Hokkien are usually wrong
+    assert not ok("Bola", "", "nan") and ok("我们开会", "我们开会。(Wǒmen kāihuì.)", "zh")
+
+
+# ---- devices ----
+def test_speaker_recording_fills_gaps_but_not_the_hours_a_pc_slept(monkeypatch):
+    import sys
+
+    import numpy as np
+
+    from ucap import audio
+    made = {}
+
+    class PyAudio:
+        def get_default_wasapi_loopback(self): return {"defaultSampleRate": 48000.0, "maxInputChannels": 2, "index": 7}
+        def terminate(self): made["closed"] = True
+
+        def open(self, **kw):
+            made.update(kw)
+            return SimpleNamespace(stop_stream=lambda: None, close=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "pyaudiowpatch", SimpleNamespace(PyAudio=PyAudio, paInt16=8, paContinue=0))
+    clock = {"t": 100.0}
+    monkeypatch.setattr(audio.time, "monotonic", lambda: clock["t"])
+    rec = audio.LoopbackRecorder(24000)
+    rec.start()
+    assert made["rate"] == 48000 and made["input_device_index"] == 7
+
+    def play(seconds):
+        n = int(48000 * seconds)
+        tone = (np.sin(np.arange(n) * 0.05) * 9000).astype(np.int16)
+        clock["t"] += seconds
+        assert made["stream_callback"](np.repeat(tone, 2).tobytes(), n, None, 0) == (None, 0)
+
+    play(1.0)
+    clock["t"] += 2.0                                            # nothing plays: Windows delivers nothing
+    play(0.5)
+    out = rec.drain()
+    assert abs(out.size - 3.5 * 24000) < 50 and _rms(out[int(1.2 * 24000):int(2.8 * 24000)]) == 0
+    assert _rms(out[1000:20000]) > 5000 and _rms(out[int(3.05 * 24000):int(3.45 * 24000)]) > 5000
+    clock["t"] += 9 * 3600
+    assert rec.drain().size == 0                                 # not nine hours of zeros
+    play(1.0)
+    assert abs(rec.drain().size - 24000) < 50
+    rec.stop()
+    assert made["closed"]
+
+
+def test_default_microphone_goes_through_the_windows_mapper(monkeypatch):
+    import sys
+
+    from ucap import audio
+    opened = []
+    devices = [{"name": "Microsoft Sound Mapper - Input", "max_input_channels": 2}, {"name": "Mic", "max_input_channels": 1}]
+    sd = SimpleNamespace(query_hostapis=lambda: [{"name": "Other", "devices": [1]}, {"name": "MME", "devices": [0, 1]}],
+                         query_devices=lambda i: devices[i],
+                         InputStream=lambda **kw: opened.append(kw) or SimpleNamespace(start=lambda: None))
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
+    audio.Recorder().start(None, 24000)
+    audio.Recorder().start(1)
+    devices[0]["name"] = "Something else"
+    audio.Recorder().start(None)
+    assert [(o["device"], o["samplerate"]) for o in opened] == [(0, 24000), (1, 16000), (None, 16000)]
+
+
+def test_default_output_can_be_read():
+    from ucap import audio
+    assert isinstance(audio.default_output(), str)
+
+
+def test_the_user_is_only_singled_out_in_a_clear_online_meeting():
+    import numpy as np
+
+    from ucap.speakers import find_me
+
+    def who(turns, playing):
+        levels = np.zeros((6000, 2), int)
+        for s, e in playing:
+            levels[s * 10:e * 10, 1] = 500
+        return find_me([[float(s), float(e), w, "id", "x"] for s, e, w in turns],
+                       SimpleNamespace(levels=lambda a, b: levels), 600.0)
+
+    online = [(0, 30, "S1"), (30, 60, "S2"), (60, 90, "S1"), (90, 130, "S3")]
+    assert who(online, [(30, 60), (90, 130)]) == "S1"
+    assert who([*online, (130, 131, "S9")], [(30, 60), (90, 130)]) == "S1"           # a cough is no second person
+    assert who([*online, (130, 160, "S4")], [(30, 60), (90, 130)]) is None           # a colleague at the same PC
+    assert who([(0, 300, "S1"), (300, 320, "S2")], [(300, 320)]) is None             # one speaker, one short video
+    assert who(online, []) is None                                                   # everybody in one room

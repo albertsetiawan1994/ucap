@@ -253,9 +253,10 @@ def classify_error(exc: Exception) -> UcapError:
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.1-flash-lite"]
-RETRYABLE = ("busy", "model")
+RETRYABLE = ("busy", "model", "refused")
 TIMEOUT_MS = 20_000
-_HIDDEN = ("image", "nano-banana", "deep-research", "antigravity", "embedding", "tts", "gemma")
+# "transcribe" models only listen: they take no instructions, so they cannot be the dictation model
+_HIDDEN = ("image", "nano-banana", "deep-research", "antigravity", "embedding", "tts", "gemma", "transcribe")
 # still listed by models.list() but return 404 "no longer available to new users"
 RETIRED_MODELS = {"gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"}
 
@@ -279,14 +280,17 @@ def filter_models(models) -> list[str]:
 
 
 MODEL_CHAIN = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash"]
+# Meetings are not in a hurry: strongest free model first.
+MEETING_CHAIN = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
+                 "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 MAX_ATTEMPTS = 8
 BUDGET_S = 30.0
 
 
-def fallback_order(chosen: str, available: list[str] | None = None) -> list[str]:
-    """chosen -> MODEL_CHAIN, no duplicates; fallbacks the account doesn't list are dropped."""
-    rest = [m for m in MODEL_CHAIN if not available or m in available]
-    return list(dict.fromkeys([chosen, *rest]))
+def fallback_order(chosen: str, available: list[str] | None = None, chain=MODEL_CHAIN) -> list[str]:
+    """chosen -> chain, no duplicates; fallbacks the account doesn't list are dropped. chosen "" = chain only."""
+    rest = [m for m in chain if not available or m in available]
+    return list(dict.fromkeys([m for m in (chosen, *rest) if m])) or list(chain)
 
 
 _CLIENTS: dict = {}
@@ -329,24 +333,38 @@ def list_models(api_key: str, client=None) -> list[str]:
         raise classify_error(exc) from exc
 
 
+def _check_finished(resp) -> None:
+    """A refused or cut-off answer must not pass for silence: raise, so the next model gets a try."""
+    cands = getattr(resp, "candidates", None) or []
+    reason = getattr(getattr(resp, "prompt_feedback", None), "block_reason", None) \
+        or (getattr(cands[0], "finish_reason", None) if cands else None)
+    name = str(getattr(reason, "name", reason) or "")
+    if name not in ("", "STOP", "FINISH_REASON_UNSPECIFIED"):
+        raise UcapError("refused", name)
+
+
 def generate(pool, model: str, system_prompt: str, contents: list, available: list[str] | None = None,
              client_factory=None, clock=time.monotonic, timeout_ms: int = TIMEOUT_MS,
-             budget_s: float = BUDGET_S) -> dict:
+             budget_s: float = BUDGET_S, chain=MODEL_CHAIN, config: dict | None = None, blame_key: bool = True,
+             api_version: str | None = None) -> dict:
     """One request through the key pool (used for dictation, voice edits, meeting notes and Q&A).
 
     For each model in the chain, try each usable key in order. Quota -> next key (and remember the quota);
-    invalid key -> mark it and try the next key; busy / missing model / timeout -> next model.
-    Stops after MAX_ATTEMPTS requests or budget_s seconds.
-    Returns {"text", "model", "key_id", "label", "switched"}.
+    invalid key -> mark it and try the next key; busy / missing model / timeout / refused -> next model.
+    Stops after MAX_ATTEMPTS requests or budget_s seconds. `config` overrides fields of the request config.
+    blame_key=False: "permission denied" is about this model, so the key stays usable for the others.
+    api_version: None = the SDK's default; Google documents speech-to-text for "v1beta" only.
+    Returns {"text", "resp", "model", "key_id", "label", "switched"}.
     """
     from google.genai import types
     client_factory = client_factory or _make_client
     keys = pool.usable()
     if not keys:
         raise UcapError("no_key")
-    first = (keys[0]["id"], model)
+    order = fallback_order(model, available, chain)
+    first = (keys[0]["id"], order[0])
     start, attempts, last = clock(), 0, None
-    for name in fallback_order(model, available):
+    for name in order:
         for key in pool.usable():
             if pool.blocked_until(key["id"], name):
                 last = last or UcapError("quota")
@@ -357,9 +375,11 @@ def generate(pool, model: str, system_prompt: str, contents: list, available: li
             attempts += 1
             pool.count(key["id"], name)
             try:
-                cfg = types.GenerateContentConfig(
-                    system_instruction=system_prompt, temperature=0.0,
-                    http_options=types.HttpOptions(timeout=int(min(timeout_ms, remaining * 1000))))
+                cfg = types.GenerateContentConfig(**{
+                    "system_instruction": system_prompt, "temperature": 0.0,
+                    "http_options": types.HttpOptions(timeout=int(min(timeout_ms, remaining * 1000)),
+                                                      api_version=api_version),
+                    **(config or {})})
                 secret = pool.secret_of(key["id"])
                 client = client_factory(secret)  # keep a reference for the whole request
                 try:
@@ -370,7 +390,8 @@ def generate(pool, model: str, system_prompt: str, contents: list, available: li
                     _drop_client(secret)  # stale connection: rebuild once and retry
                     client = client_factory(secret)
                     resp = client.models.generate_content(model=name, contents=contents, config=cfg)
-                return {"text": (resp.text or "").strip(), "model": name, "key_id": key["id"],
+                _check_finished(resp)
+                return {"text": (resp.text or "").strip(), "resp": resp, "model": name, "key_id": key["id"],
                         "label": key.get("label", ""), "switched": (key["id"], name) != first}
             except Exception as exc:  # noqa: BLE001 - everything becomes a readable message
                 err = classify_error(exc)
@@ -379,7 +400,8 @@ def generate(pool, model: str, system_prompt: str, contents: list, available: li
                     pool.mark_quota(key["id"], name, str(exc))
                     continue
                 if err.code == "invalid_key":
-                    pool.mark_invalid(key["id"])
+                    if blame_key:
+                        pool.mark_invalid(key["id"])
                     continue
                 if err.code in RETRYABLE:
                     break  # this model is the problem, not the key
@@ -388,13 +410,11 @@ def generate(pool, model: str, system_prompt: str, contents: list, available: li
 
 
 def transcribe(wav_bytes: bytes, pool, model: str, system_prompt: str, available: list[str] | None = None,
-               client_factory=None, clock=time.monotonic, instruction: str = USER_INSTRUCTION,
-               timeout_ms: int = TIMEOUT_MS, budget_s: float = BUDGET_S, images=()) -> dict:
-    """One audio clip (plus optional JPEG screenshots) through the key pool; `instruction` is the text sent along."""
+               client_factory=None, clock=time.monotonic, instruction: str = USER_INSTRUCTION, chain=MODEL_CHAIN) -> dict:
+    """One dictation through the key pool; `instruction` is the text sent along."""
     from google.genai import types
-    contents = [types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                *(types.Part.from_bytes(data=img, mime_type="image/jpeg") for img in images), instruction]
-    return generate(pool, model, system_prompt, contents, available, client_factory, clock, timeout_ms, budget_s)
+    contents = [types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"), instruction]
+    return generate(pool, model, system_prompt, contents, available, client_factory, clock, chain=chain)
 
 
 def test_key(api_key: str, model: str, client=None) -> dict:

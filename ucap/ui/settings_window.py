@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import re
 import threading
 import time
 
@@ -10,14 +11,16 @@ from PySide6.QtGui import QColor, QFont, QPainter, QTextBlockFormat, QTextCharFo
 from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLayout,
                                QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
                                QListWidget, QListWidgetItem, QScrollArea, QStackedWidget, QTableWidget, QTableWidgetItem,
-                               QTextEdit, QVBoxLayout, QWidget)
+                               QTextBrowser, QVBoxLayout, QWidget)
 
-from .. import __version__, i18n, meetings
+from .. import __version__, i18n, meetings, player, speakers, transcriber
 from ..audio import list_input_devices
 from ..dictionary import suggest_terms
-from ..gemini_client import DEFAULT_MODEL, FALLBACK_MODELS, LANGUAGE_NAMES
-from ..hotkey import format_combo, normalize_key
+from ..errors import UcapError
+from ..gemini_client import DEFAULT_MODEL, FALLBACK_MODELS, LANGUAGE_NAMES, MEETING_CHAIN
+from ..hotkey import format_combo, is_modifiers_only, normalize_key
 from ..keypool import MAX_KEYS, mask
+from ..meeting_audio import MeetingAudio
 from ..styles import APP_STYLES, STYLES
 from . import theme as th
 
@@ -26,8 +29,11 @@ TABS = ("general", "gemini", "dict", "snippets", "styles", "history", "meetings"
 # Segoe Fluent Icons / MDL2 code points: Settings, Permissions (key), Dictionary, Paste, Font, History, People, Chart
 GLYPHS = dict(zip(TABS, ("", "", "", "", "", "", "", "")))
 COMPACT_WIDTH = 860  # narrower windows get an icon-only sidebar
+NARROW_WIDTH = 720  # narrower windows stack the fields and buttons of the meetings page
 SPLIT_WIDTH = 1180  # wider windows show the meeting list and the reading panel side by side
 PAGE_MAX_WIDTH = 980
+MEETINGS_MAX_WIDTH = 1360  # the list and the reading panel sit side by side
+SPEAKER_COLORS = ("#2F6FDE", "#0B8A5F", "#8B5CF6", "#B45309", "#DB2777", "#0E7490", "#5B6472")
 
 
 class _Bars(QWidget):
@@ -200,18 +206,37 @@ def _render_notes(edit, md):
             in_ai = "(ai)" in block.text().lower()
             cf = QTextCharFormat()
             cf.setProperty(QTextFormat.FontSizeAdjustment, 0)  # markdown headings scale up on their own
-            cf.setFontPointSize(14 if level == 1 else 12)
+            cf.setFontPointSize({1: 14, 2: 12}.get(level, 10.5))
             cf.setFontWeight(QFont.Bold)
-            cf.setForeground(QColor(th.TEXT if level == 1 else th.ACCENT_DARK))
+            cf.setForeground(QColor(th.ACCENT_DARK if level == 2 else th.TEXT))
             cur.mergeCharFormat(cf)
             bf.setLineHeight(110, 1)
-            bf.setTopMargin(4 if level == 1 else 14)
-            bf.setBottomMargin(6)
+            bf.setTopMargin({1: 4, 2: 14}.get(level, 8))
+            bf.setBottomMargin(6 if level < 3 else 3)
         elif in_ai and block.text().strip():
             bf.setBackground(QColor(th.ACCENT_SOFT))
         cur.mergeBlockFormat(bf)
         block = block.next()
     edit.moveCursor(QTextCursor.Start)
+
+
+def _transcript_html(m, ui, at=None):
+    """Speaker turns with links: t:<seconds> to listen, s:<speaker id> to name. `at` marks the turn of that moment."""
+    order = {}
+    marked = max((t[0] for t in m["turns"] if t[0] <= at + 0.5), default=None) if at is not None else None
+    rows = []
+    for s, e, who, lang, text in m["turns"]:
+        color = th.ACCENT_DARK if who == speakers.ME else SPEAKER_COLORS[order.setdefault(who, len(order)) % len(SPEAKER_COLORS)]
+        mark = f"background-color:{th.ACCENT_SOFT};" if s == marked else ""
+        rows.append((s, f'<p style="margin:0 0 11px 0;{mark}"><a name="t{int(s)}"></a>'
+                        f'<a href="t:{int(s)}" style="color:{th.MUTED};text-decoration:none">{transcriber.clock(s)}</a>'
+                        f'&nbsp;&nbsp;<a href="s:{_esc(who)}" style="color:{color};text-decoration:none"><b>'
+                        f'{_esc(meetings.speaker_name(m, who, ui))}</b></a>&nbsp;&nbsp;'
+                        f'<span style="color:{th.MUTED}">{_esc(i18n.lang_name(ui, lang))}</span><br/>{_esc(text)}</p>'))
+    for s, e, kind in meetings.gaps(m):
+        rows.append((s, f'<p style="margin:0 0 11px 0;color:{th.MUTED}">{transcriber.clock(s)}-{transcriber.clock(e)}'
+                        f'&nbsp;&nbsp;<i>{_esc(i18n.t(ui, "gap_" + kind))}</i></p>'))
+    return "".join(r for _, r in sorted(rows, key=lambda r: r[0])), marked
 
 
 def _card(page_lay, title=None, stretch=0):
@@ -238,6 +263,8 @@ class SettingsWindow(QWidget):
         self.setMinimumSize(560, 480)
         self.tab_index = 0
         self._meet_view = "notes"
+        self._meet_people = ""  # typed for the next meeting; survives a rebuild of the window
+        self._chats: dict[str, list] = {}  # questions and answers per meeting id, or "all"
         self._meet_tick = QTimer(self, interval=1000, timeout=self.refresh_meeting)
         self._meet_tick.start()
         self._layout = QHBoxLayout(self)
@@ -267,6 +294,8 @@ class SettingsWindow(QWidget):
         try:  # meetings: list beside the reading panel on wide windows, above it on narrow ones
             self.meet_split.setDirection(QBoxLayout.LeftToRight if self.width() >= SPLIT_WIDTH
                                          else QBoxLayout.TopToBottom)
+            for lay in (self.meet_who, self.meet_top):
+                lay.setDirection(QBoxLayout.LeftToRight if self.width() >= NARROW_WIDTH else QBoxLayout.TopToBottom)
         except (RuntimeError, AttributeError):
             pass
         compact = self.width() < COMPACT_WIDTH
@@ -303,7 +332,7 @@ class SettingsWindow(QWidget):
                                        self._tab_styles, self._tab_history, self._tab_meetings,
                                        self._tab_stats)):
             page = QWidget()
-            page.setMaximumWidth(PAGE_MAX_WIDTH)
+            page.setMaximumWidth(MEETINGS_MAX_WIDTH if key == "meetings" else PAGE_MAX_WIDTH)
             self._page_lay = QVBoxLayout(page)
             self._page_lay.setContentsMargins(0, 4, 6, 8)
             self._page_lay.setSpacing(14)
@@ -522,6 +551,9 @@ class SettingsWindow(QWidget):
             keys = list(dict.fromkeys(normalize_key(k) for k in combo.split("+") if k.strip()))
             if keys and keys != ["esc"]:
                 value = "+".join(keys)
+                if key in ("paste_hotkey", "meeting_hotkey") and is_modifiers_only(value):
+                    QMessageBox.warning(self, "Ucap", self.t("hotkey_needs_key"))
+                    return
                 other = self.app.hotkey_conflict(key, value)
                 if other:
                     QMessageBox.warning(self, "Ucap", self.t("hotkey_conflict", other=self.t(other)))
@@ -538,6 +570,7 @@ class SettingsWindow(QWidget):
         self._key_msg: dict[str, tuple[str, str]] = {}
         lay.addWidget(_label(self.t("keys_title"), "CardTitle"))
         lay.addWidget(_label(self.t("keys_note"), "Muted", wrap=True))
+        lay.addWidget(_label(self.t("privacy_note"), "Muted", wrap=True))
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -577,7 +610,6 @@ class SettingsWindow(QWidget):
         self.model_box = QComboBox()
         self.model_box.setEditable(True)
         self.model_box.setMinimumWidth(260)
-        self.fill_models()
         self.model_box.currentTextChanged.connect(
             lambda v: self._changed("model", v.strip() or DEFAULT_MODEL))
         mrow.addWidget(self.model_box)
@@ -586,6 +618,18 @@ class SettingsWindow(QWidget):
         mrow.addStretch()
         lay.addLayout(mrow)
         lay.addWidget(_label(self.t("model_note", default=DEFAULT_MODEL), "Muted", wrap=True))
+        mrow = QHBoxLayout()
+        mrow.addWidget(_label(self.t("meeting_model"), "Field"))
+        mrow.addSpacing(12)
+        self.meeting_model_box = QComboBox()
+        self.meeting_model_box.setMinimumWidth(260)
+        self.meeting_model_box.currentIndexChanged.connect(
+            lambda i: self._changed("meeting_model", self.meeting_model_box.itemData(i) or ""))
+        mrow.addWidget(self.meeting_model_box)
+        mrow.addStretch()
+        lay.addLayout(mrow)
+        lay.addWidget(_label(self.t("meeting_model_note", speech=transcriber.SPEECH_MODEL), "Muted", wrap=True))
+        self.fill_models()
         self.refresh_keys()
 
     def refresh_keys(self):
@@ -701,6 +745,14 @@ class SettingsWindow(QWidget):
         box.clear()
         box.addItems(self.app.settings["model_list"] or FALLBACK_MODELS)
         box.setCurrentText(self.app.settings["model"])
+        box.blockSignals(False)
+        box, chosen = self.meeting_model_box, self.app.settings["meeting_model"]
+        box.blockSignals(True)
+        box.clear()
+        box.addItem(self.t("meeting_model_auto"), "")
+        for name in dict.fromkeys([*(self.app.settings["model_list"] or MEETING_CHAIN), *([chosen] if chosen else [])]):
+            box.addItem(name, name)
+        box.setCurrentIndex(max(0, box.findData(chosen)))
         box.blockSignals(False)
 
     def _refresh_models(self):
@@ -951,10 +1003,15 @@ class SettingsWindow(QWidget):
         btns.addWidget(_button(self.t("add_dict"), slot=add_dict))
         btns.addWidget(_button(self.t("remove"), slot=remove))
         btns.addWidget(_button(self.t("clear_all"), slot=clear))
+        btns.addWidget(_button(self.t("acc_open"), slot=self._accuracy))
         lay.addLayout(btns)
         lay.addWidget(table, 1)
         table.doubleClicked.connect(lambda _: copy())
         self.refresh_history()
+
+    def _accuracy(self):
+        from .dialogs import AccuracyDialog
+        AccuracyDialog(self).exec()
 
     def refresh_history(self):
         _fill(self.hist_table, [(e["time"], e["app"],
@@ -966,21 +1023,39 @@ class SettingsWindow(QWidget):
     def _tab_meetings(self, lay):
         lay.addWidget(_label(self.t("meet_rec_title"), "CardTitle"))
         lay.addWidget(_label(self.t("meet_help"), "Muted", wrap=True))
-        for key in ("meeting_system_audio", "meeting_screen_speakers"):
-            cb = QCheckBox(self.t(key.replace("meeting_", "meet_")))
+        me = self.meet_me = QLineEdit(self.app.settings["my_name"])
+        me.setPlaceholderText(self.t("meet_my_name_ph"))
+        me.editingFinished.connect(lambda: self._changed("my_name", me.text().strip()))
+        self.meet_people = QLineEdit(self._meet_people)
+        self.meet_people.setPlaceholderText(self.t("meet_people_ph"))
+        self.meet_people.textChanged.connect(self._people_changed)
+        self.meet_who = QBoxLayout(QBoxLayout.LeftToRight)
+        self.meet_who.setSpacing(12)
+        for key, field, stretch in (("meet_my_name", me, 1), ("meet_people", self.meet_people, 3)):
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            row.addWidget(_label(self.t(key), "Field"))
+            row.addWidget(field, 1)
+            self.meet_who.addLayout(row, stretch)
+        lay.addLayout(self.meet_who)
+        options = _Flow(spacing=18)
+        for key in ("meeting_system_audio", "meeting_screen_speakers", "meeting_keep_audio"):
+            cb = QCheckBox(self.t(key.replace("meeting_", "meet_"), days=meetings.AUDIO_DAYS))
+            if key == "meeting_keep_audio":
+                cb.setToolTip(self.t("meet_keep_audio_tip"))
             cb.setChecked(bool(self.app.settings[key]))
             cb.toggled.connect(lambda v, k=key: self._changed(k, v))
-            lay.addWidget(cb)
+            options.addWidget(cb)
+        lay.addLayout(options)
         top = QHBoxLayout()
         self.meet_btn = _button("", True, self.app.meeting_toggle)
-        self.meet_retry_btn = _button(self.t("meet_retry"), slot=self.app.meeting_retry)
         self.meet_status = _label("", wrap=True)
         top.addWidget(self.meet_btn)
-        top.addWidget(self.meet_retry_btn)
         top.addWidget(self.meet_status, 1)
         lay.addLayout(top)
         self.meet_bar = QProgressBar()
         self.meet_bar.setTextVisible(False)
+        self.meet_bar.setMaximum(100)
         self.meet_bar.setFixedHeight(6)
         self.meet_bar.hide()
         lay.addWidget(self.meet_bar)
@@ -1009,6 +1084,8 @@ class SettingsWindow(QWidget):
         lay.addWidget(table, 1)
 
         lay = _card(self.meet_split, stretch=3)
+        self.meet_top = QBoxLayout(QBoxLayout.LeftToRight)
+        self.meet_top.setSpacing(6)
         top = QHBoxLayout()
         top.setSpacing(6)
         self._meet_btns = {}
@@ -1022,21 +1099,43 @@ class SettingsWindow(QWidget):
             self._meet_btns[view] = b
             top.addWidget(b)
         top.addStretch()
+        self.meet_top.addLayout(top, 1)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.meet_name_btn = _button(self.t("meet_speakers"), slot=lambda: self._meet_name())
+        top.addWidget(self.meet_name_btn)
         more = _button(self.t("meet_more"))
         menu = QMenu(more)
         menu.addAction(self.t("meet_rename"), self._meet_rename)
         menu.addAction(self.t("meet_copy"), self._meet_copy)
         menu.addAction(self.t("meet_export"), self._meet_export)
         menu.addSeparator()
-        menu.addAction(self.t("meet_delete"), self._meet_delete)
+        self.meet_redo = menu.addAction(self.t("meet_reprocess"), self._meet_reprocess)
+        self.meet_del = menu.addAction(self.t("meet_delete"), self._meet_delete)
+        menu.aboutToShow.connect(self._meet_menu)
         more.setMenu(menu)
         top.addWidget(more)
-        lay.addLayout(top)
+        top.addStretch()
+        self.meet_top.addLayout(top)
+        lay.addLayout(self.meet_top)
+
+        info = QHBoxLayout()
+        self.meet_info = _label("", "Muted")
+        self.meet_info.setWordWrap(True)
+        info.addWidget(self.meet_info, 1)
+        self.meet_fix = _button(self.t("meet_continue"), True, self._meet_continue)
+        info.addWidget(self.meet_fix)
+        self.meet_stop_play = _button("■ " + self.t("meet_stop_play"), slot=self._stop_playing)
+        self.meet_stop_play.hide()
+        info.addWidget(self.meet_stop_play)
+        lay.addLayout(info)
 
         self.meet_stack = QStackedWidget()
-        detail = QTextEdit()
-        detail.setReadOnly(True)
+        detail = QTextBrowser()
+        detail.setOpenLinks(False)
+        detail.anchorClicked.connect(lambda url: self._follow(url.toString()))
         self.meet_detail = detail
+        self._meet_shown = None  # what the panel shows now, to leave the scroll position alone when nothing changed
         self.meet_stack.addWidget(detail)
         self.meet_stack.addWidget(self._chat_panel())
         self.meet_stack.setMinimumHeight(380)
@@ -1086,10 +1185,12 @@ class SettingsWindow(QWidget):
         lb = QLabel(text)
         lb.setWordWrap(True)
         lb.setTextFormat(Qt.MarkdownText if markdown else Qt.PlainText)
-        lb.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lb.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        lb.linkActivated.connect(self._follow)
         fl.addWidget(lb)
         if copy:
-            fl.addWidget(_button(self.t("copy"), slot=lambda: self.app.copy_text(text)), 0, Qt.AlignRight)
+            plain = re.sub(r"\[([^\]]+)\]\(m:[^)]*\)", r"\1", text)
+            fl.addWidget(_button(self.t("copy"), slot=lambda: self.app.copy_text(plain)), 0, Qt.AlignRight)
         row = QWidget()
         rl = QHBoxLayout(row)
         rl.setContentsMargins(0, 0, 0, 0)
@@ -1107,19 +1208,112 @@ class SettingsWindow(QWidget):
         i = _sel(self.meet_table)
         return self._meet_rows[i] if i is not None and i < len(self._meet_rows) else None
 
-    def _meet_show(self, view):
+    def _people_changed(self, text):
+        self._meet_people = text
+        if self.app.meet:  # typed after the meeting started: still used from the next stretch on
+            self.app.meet.m["people"][:] = self.meeting_people()
+
+    def meeting_people(self) -> list[str]:
+        return [p.strip() for p in self._meet_people.split(",") if p.strip()]
+
+    def _meet_show(self, view, at=None):
+        """Notes, transcript (scrolled to the turn at `at` seconds) or questions for the selected meeting."""
         self._meet_view = view
         self._meet_btns[view].setChecked(True)
         self.meet_stack.setCurrentIndex(1 if view == "ask" else 0)
-        m = self._meet_current()
+        m, ui = self._meet_current(), self.app.settings["ui_lang"]
+        self.meet_name_btn.setVisible(bool(m and m.get("turns")))
+        self._meet_state(m, view)
         if view == "ask":
             return
+        shown = m and (m["id"], view, ui, m["summary"], str(m.get("names")), len(m.get("turns", ())), str(meetings.gaps(m)))
+        if shown == self._meet_shown and at is None:
+            return
+        self._meet_shown = shown
         if not m:
             self.meet_detail.clear()
         elif view == "notes":
-            _render_notes(self.meet_detail, meetings.clean_summary(m["summary"]))
+            _render_notes(self.meet_detail, meetings.link_times(meetings.clean_summary(m["summary"]))
+                          if m.get("turns") else meetings.clean_summary(m["summary"]))
+        elif "turns" in m:
+            page, marked = _transcript_html(m, ui, at)
+            self.meet_detail.setHtml(page)
+            if marked is not None:
+                self.meet_detail.scrollToAnchor(f"t{int(marked)}")
         else:
             self.meet_detail.setPlainText(m["transcript"])
+
+    def _meet_state(self, m, view):
+        """The line above the text: what is still missing and whether it can be continued, or what was spoken."""
+        text, fix = "", False
+        if m:
+            job, sound = self.app.jobs.get(m["id"]), MeetingAudio(self.app.meetings.folder(m["id"]))
+            missing = [f"{transcriber.clock(s)}-{transcriber.clock(e)}" for s, e, kind in meetings.gaps(m)
+                       if kind in ("failed", "waiting")]
+            if job:
+                text = self.t("meet_state_recording") if job.state == "recording" \
+                    else self.t("meet_state_working", pct=int(job.progress() * 100))
+            elif m.get("status") == "incomplete" and missing and not sound.exists:
+                text = self.t("meet_state_missing", what=", ".join(missing)) + " " + self.t("meet_state_no_audio")
+            elif m.get("status") == "incomplete":
+                text, fix = self.t("meet_state_missing", what=", ".join(missing)) if missing \
+                    else self.t("meet_state_no_notes"), True
+                if m.get("error"):
+                    text += " " + i18n.error_text(self.app.settings["ui_lang"], UcapError(*m["error"]))
+            elif view == "notes" and not m["summary"]:
+                text = self.t("meet_too_short")
+            elif view == "transcript" and m.get("turns"):
+                text = " · ".join(filter(None, (
+                    self.t("meet_langs", langs=meetings.language_shares(m, self.app.settings["ui_lang"])),
+                    self.t("meet_models", models=", ".join(m["models"])) if m["models"] else "",
+                    self.t("meet_click_time") if sound.exists else "")))
+        self.meet_info.setText(text)
+        self.meet_info.setVisible(bool(text))
+        self.meet_fix.setVisible(fix)
+
+    def _meet_continue(self):
+        m = self._meet_current()
+        if m:
+            self.app.meeting_continue(m)
+
+    def _meet_menu(self):
+        m = self._meet_current()
+        free = m is not None and m["id"] not in self.app.jobs
+        self.meet_del.setEnabled(free)
+        self.meet_redo.setEnabled(free and "turns" in m and MeetingAudio(self.app.meetings.folder(m["id"])).exists)
+
+    def _meet_reprocess(self):
+        m = self._meet_current()
+        if m and QMessageBox.question(self, "Ucap", self.t("confirm_reprocess")) == QMessageBox.Yes:
+            self.app.meeting_continue(m, from_scratch=True)
+
+    def _meet_name(self, who=None):
+        from .dialogs import name_speakers
+        m = self._meet_current()
+        if m and m.get("turns") and name_speakers(self, m, who):
+            self._meet_show(self._meet_view)
+
+    def _follow(self, link):
+        """t:<seconds> = that moment of this meeting, m:<id>:<seconds> = of another one, s:<speaker id> = name them."""
+        kind, _, rest = link.partition(":")
+        if kind == "s":
+            self._meet_name(rest)
+        elif kind == "m":
+            mid, _, at = rest.partition(":")
+            self.meet_filter.clear()
+            self.refresh_meetings_list(select=mid)
+            self._meet_show("transcript" if at else "notes", int(at) if at else None)
+        elif kind == "t" and self._meet_view == "notes":
+            self._meet_show("transcript", int(rest))
+        elif kind == "t":
+            m = self._meet_current()
+            sound = MeetingAudio(self.app.meetings.folder(m["id"]))
+            if sound.exists and player.play(sound.path, int(rest)):
+                self.meet_stop_play.show()
+
+    def _stop_playing(self):
+        player.stop()
+        self.meet_stop_play.hide()
 
     def _meet_copy(self):
         m = self._meet_current()
@@ -1130,7 +1324,8 @@ class SettingsWindow(QWidget):
         m = self._meet_current()
         if not m:
             return
-        title, ok = QInputDialog.getText(self, "Ucap", self.t("meet_rename_prompt"), text=m["title"])
+        title, ok = QInputDialog.getText(self, "Ucap", self.t("meet_rename_prompt"),
+                                         text=meetings.title_of(m, self.app.settings["ui_lang"]))
         if ok and title.strip():
             self.app.meetings.update(m["id"], title=title.strip())
             self.refresh_meetings_list(select=m["id"])
@@ -1139,16 +1334,18 @@ class SettingsWindow(QWidget):
         m = self._meet_current()
         if not m:
             return
-        name = "".join(c for c in m["title"] if c not in '\\/:*?"<>|').strip() or "rapat"
+        ui = self.app.settings["ui_lang"]
+        name = "".join(c for c in meetings.title_of(m, ui) if c not in '\\/:*?"<>|').strip() or "rapat"
         path, _ = QFileDialog.getSaveFileName(self, "Ucap", f"{name}.md", self.t("md_files"))
         if path:
             with open(path, "w", encoding="utf-8") as f:
-                f.write(meetings.to_markdown(m))
+                f.write(meetings.to_markdown(m, ui))
             QMessageBox.information(self, "Ucap", self.t("exported"))
 
     def _meet_delete(self):
         m = self._meet_current()
         if m and QMessageBox.question(self, "Ucap", self.t("confirm_delete_meeting")) == QMessageBox.Yes:
+            self._stop_playing()  # Windows keeps the file open while it plays
             self.app.meetings.remove(m["id"])
             self.refresh_meetings_list()
 
@@ -1167,6 +1364,7 @@ class SettingsWindow(QWidget):
             return
         self.meet_ask_btn.setEnabled(False)
         pending = self._bubble(self.t("meet_asking"))
+        chat = self._chats.setdefault(only["id"] if only else "all", [])
 
         def done(answer, err):
             self.meet_ask_btn.setEnabled(True)
@@ -1174,47 +1372,48 @@ class SettingsWindow(QWidget):
             if err is not None:
                 self._bubble(i18n.error_text(self.app.settings["ui_lang"], err))
             else:
-                self._bubble(answer, markdown=True, copy=True)
+                chat.append((q, answer))
+                self._bubble(meetings.link_sources(answer, self.app.meetings.items, only), markdown=True, copy=True)
 
-        self.app.ask_notes(q, done, only=only)
+        self.app.ask_notes(q, done, only=only, history=chat)
 
     def refresh_meetings_list(self, select=None):
         """Rebuild the list (filtered by the search box); keeps the selected meeting, or selects `select`."""
         try:
             keep = select or (self._meet_current() or {}).get("id")
             self._meet_rows = meetings.search(self.app.meetings.items, self.meet_filter.text())
-            _fill(self.meet_table, [(m["title"], m["started"], f"{max(1, m['secs'] // 60)} min")
-                                    for m in self._meet_rows])
+            ui, table = self.app.settings["ui_lang"], self.meet_table
+            table.blockSignals(True)  # one refresh at the end instead of one per row
+            _fill(table, [(("● " if m["id"] in self.app.jobs else "⚠ " if m.get("status") == "incomplete" else "")
+                           + meetings.title_of(m, ui), m["started"],
+                           f"{max(1, int(m['secs'] or m.get('upto', 0)) // 60)} min")
+                          for m in self._meet_rows])
             for i, m in enumerate(self._meet_rows):
                 if m["id"] == keep:
-                    self.meet_table.selectRow(i)
+                    table.selectRow(i)
+            table.blockSignals(False)
             self._meet_show(self._meet_view)
         except (RuntimeError, AttributeError):  # window being rebuilt
             pass
 
     def refresh_meeting(self):
         try:
-            m = self.app.meet
-            rec = m is not None and m.state == "recording"
-            busy = m is not None and m.state == "processing"
+            rec = self.app.meet
+            busy = [s for s in self.app.jobs.values() if s is not rec]
             self.meet_btn.setText(self.t("meet_stop" if rec else "meet_start"))
-            self.meet_btn.setEnabled(not busy)
-            self.meet_retry_btn.setVisible(m is not None and m.state == "done" and m.needs_retry)
-            self.meet_bar.setVisible(busy)
+            text = []
             if rec:
-                e = m.elapsed()
-                text = self.t("meet_recording", time=f"{e // 60}:{e % 60:02d}")
-                if self.app.settings["meeting_system_audio"] and m.loop is None:
-                    text += " · " + self.t("meet_mic_only")
-            elif busy:
-                self.meet_bar.setMaximum(max(1, m.total))
-                self.meet_bar.setValue(m.done)
-                text = self.t("meet_working", done=m.done, total=m.total)
-            elif m is not None:
-                text = self.t("meet_missing", n=max(1, len(m.failed)))
-            else:
-                text = self.t("meet_idle")
-            self.meet_status.setText(text)
+                text.append(self.t("meet_recording", time=transcriber.clock(rec.elapsed())))
+                if self.app.settings["meeting_system_audio"] and rec.loop is None:
+                    text.append(self.t("meet_mic_only"))
+            if busy:
+                pct = int(100 * sum(s.progress() for s in busy) / len(busy))
+                self.meet_bar.setValue(pct)
+                text.append(self.t("meet_working", n=len(busy), pct=pct))
+            self.meet_bar.setVisible(bool(busy))
+            self.meet_status.setText(" · ".join(text) or self.t("meet_idle"))
+            if self.meet_stop_play.isVisible() and not player.playing():
+                self._stop_playing()
         except (RuntimeError, AttributeError):
             pass
 

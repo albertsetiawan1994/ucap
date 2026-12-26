@@ -59,22 +59,12 @@ Suara Anda dikirim **sekali** ke Gemini API (Google), yang mengubahnya menjadi t
 - **Tempel dikte terakhir**: `Alt+Shift+Z` (bisa diganti) atau menu tray.
 - **Perintah "kirim"** (mati bawaan, nyalakan di tab Umum): dikte yang diakhiri "tekan enter" / "press enter" menekan Enter setelah menempel.
 - **Mati per aplikasi**: di tab Gaya per aplikasi pilih gaya *Mati* untuk aplikasi tertentu (mis. game).
-- **Rapat**: rekam rapat lewat mikrofon (potongan 5 menit diproses di latar belakang), lalu dibuat notulen:
-  ringkasan, poin penting, keputusan, tindak lanjut. Transkrip dan notulen disimpan di
-  `%APPDATA%\Ucap\meetings.json`; audio tidak disimpan. Bagian yang gagal diproses bisa dicoba lagi.
-  **Tanya notulen**: ajukan pertanyaan tentang semua rapat yang pernah dicatat.
-  Suara dari speaker (peserta rapat online) ikut direkam lewat WASAPI loopback; matikan di tab Rapat jika
-  tidak mau. Jika perangkat keluaran tidak mendukung, hanya mikrofon yang dipakai dan statusnya ditampilkan.
-  Daftar rapat bisa dicari, diubah judulnya, dan diekspor ke file .md.
-  **Tombol mulai/stop rapat**: `Alt+Shift+M` (bisa diganti di tab Umum).
-  **Nama pembicara**: transkrip memakai nama asli bila ada petunjuk, yaitu perkenalan diri ("saya Andi dari
-  tim IT"), dipanggil/dipersilakan ("silakan Pak Budi"), atau dari layar aplikasi rapat. Untuk yang terakhir,
-  setiap 15 detik Ucap mengambil tangkapan layar jendela panggilan (Zoom, Teams, Webex, Google Meet di
-  browser, dll., hanya bila judul jendelanya menunjukkan panggilan) lalu mengirimnya ke Gemini bersama
-  audio; tidak disimpan. Jendela yang tertutup jendela lain ikut tertangkap apa adanya. Bisa dimatikan di tab
-  Rapat. Nama yang sudah dikenali dipakai lagi di bagian rapat berikutnya.
-  **Saran tindak lanjut (AI)**: bagian tambahan di notulen berisi saran dari AI (pertanyaan terbuka, risiko,
-  agenda berikutnya), terpisah dari keputusan dan tindak lanjut yang benar-benar disepakati.
+- **Rapat**: rekam rapat, lalu dapatkan transkrip per pembicara, notulen rinci, dan tanya jawab. Lihat bagian
+  [Rapat](#rapat).
+- **Uji akurasi** (tab Riwayat): dengarkan rekaman dikte Anda sendiri, betulkan teksnya, lalu Ucap menghitung
+  berapa persen kata yang salah di tiap model dan menawarkan model yang paling tepat. Butuh minimal 5 rekaman yang
+  dibetulkan; 20 memberi hasil yang lebih bisa dipercaya. Rekaman tersedia bila opsi "Simpan 100 rekaman audio
+  terakhir" di tab Umum menyala.
 - **Peringatan tombol bentrok**: tombol pintas yang sama atau saling mencakup ditolak saat direkam, dan
   diberi tanda jika sudah tersimpan seperti itu.
 - **Konteks jendela**: judul jendela aktif (mis. nama kontak di WhatsApp, nama file di VS Code) dikirim ke
@@ -88,6 +78,50 @@ Suara Anda dikirim **sekali** ke Gemini API (Google), yang mengubahnya menjadi t
 Tombol pintas, mikrofon, bahasa ucapan, kunci API Gemini (disimpan di **Windows Credential Manager**,
 tidak pernah di file biasa; hingga 10 kunci, tersamar, masing-masing dengan **Uji kunci**), nama model, kamus, snippet, gaya per
 aplikasi, jalankan saat Windows mulai, bunyi penanda. Tampilan dalam Bahasa Indonesia, bisa diganti ke English (tombol ID/EN).
+
+---
+
+## Rapat
+
+Mulai dan hentikan dengan `Alt+Shift+M` (bisa diganti), tombol di tab Rapat, atau menu tray. Rapat berikutnya bisa
+langsung direkam selagi rapat sebelumnya masih diproses.
+
+**Ucapan tidak hilang**
+- Mikrofon dan suara speaker (peserta online) ditulis ke disk setiap detik. Kalau laptop mati atau Ucap tertutup,
+  paling banyak satu detik terakhir yang hilang. Saat Ucap dibuka lagi, klik **Lanjutkan** di tab Rapat.
+- Rapat ditranskripsi per bagian sekitar 13 menit, dipotong di saat hening, sudah selagi rapat berjalan. Bagian yang
+  gagal dicoba lagi otomatis tiga kali, dan bisa dilanjutkan kapan saja selama audionya masih ada.
+- Transkrip menandai bagian tanpa ucapan, bagian yang ucapannya tidak dikenali, dan bagian yang belum diproses.
+- Ucap memberi peringatan bila tidak ada suara masuk selama 3 menit, atau bila hampir tidak ada ucapan yang tertangkap.
+- Bila headset dipasang atau dicabut di tengah rapat, suara peserta online direkam dari perangkat yang baru. Mikrofon
+  ikut dipindahkan Windows bila di tab Umum dipilih "Bawaan Windows".
+
+**Siapa bicara, kapan, dan bahasa apa**
+- Suara dibedakan oleh `gemini-transcribe-1` (sampai 8 pembicara, waktu per kata, bahasa tiap giliran bicara). Bila
+  model itu tidak tersedia untuk akun Anda, model Gemini umum mengerjakannya.
+- Contoh suara tiap orang disertakan di bagian berikutnya, jadi orang yang sama tetap dikenali sepanjang rapat.
+- Di rapat online, suara yang masuk lewat mikrofon Anda dikenali sebagai Anda. Isi **Nama Anda** sekali saja.
+- Nama peserta lain berasal dari perkenalan diri dan sapaan ("silakan Pak Budi"), dari layar aplikasi rapat, atau dari
+  Anda: klik nama di transkrip, dengarkan suaranya, ketik namanya. Nama langsung dipakai di seluruh transkrip dan
+  notulen. Nama yang ditebak Ucap diberi tanda "dugaan Ucap, periksa".
+- **Ingat suara** (mati bawaan): potongan suara paling lama 8 detik per orang disimpan di komputer ini, supaya orang
+  itu dikenali di rapat berikutnya. Minta izin orangnya dulu.
+- Hokkien tidak termasuk bahasa yang didukung `gemini-transcribe-1`. Pada bahasa ucapan Otomatis atau Hokkien, model
+  Gemini umum mendengarkan ulang dan membetulkan kata-katanya, dengan kosakata Hokkien Medan bila dipilih.
+
+**Notulen**
+- Peserta, ringkasan, kelanjutan rapat sebelumnya, pembahasan per topik (siapa bilang apa, angka, alasan), keputusan,
+  tindak lanjut (penanggung jawab dan tenggat), hal yang belum terjawab, dan saran AI yang terpisah dari kesepakatan.
+- Tiap poin diakhiri waktunya. Klik waktu itu untuk membuka transkripnya; klik waktu di transkrip untuk mendengarkan.
+- **Kelanjutan rapat sebelumnya** dibuat dari notulen rapat-rapat terdahulu: janji mana yang sudah selesai, belum, atau
+  berubah. Periksa bagian ini sebelum membagikan notulen ke orang luar, karena isinya berasal dari rapat lain.
+
+**Tanya**
+- Tanyakan rapat yang dipilih atau semua rapat, dan bertanya lanjut. Jawaban menyebut rapat dan menitnya; klik untuk
+  membukanya.
+
+Audio rapat disimpan 14 hari (sekitar 22 MB per jam), lalu dihapus otomatis. **Proses ulang dari audio** di menu Lainnya
+membuat transkrip dan notulen baru, misalnya setelah mengganti model atau bahasa.
 
 ---
 
@@ -222,14 +256,32 @@ Merilis versi baru:
 - Kunci API hanya disimpan di Windows Credential Manager (layanan "Ucap", satu entri per kunci).
   Label, urutan dan status kunci ada di `settings.json`; kunci rahasia tidak pernah ditulis ke pengaturan,
   log, riwayat, atau `quota.json`.
-- Audio dikirim ke Google Gemini untuk diproses dan tidak disimpan di komputer, kecuali Anda menyalakan opsinya.
+- Audio dikte dikirim ke Google Gemini untuk diproses dan tidak disimpan di komputer, kecuali Anda menyalakan opsinya.
+- **Kunci gratis dan berbayar berbeda.** Dengan kunci gratis, Google boleh memakai isi yang dikirim (dikte, audio dan
+  tangkapan layar rapat) untuk mengembangkan produknya. Dengan kunci berbayar tidak. Lihat
+  https://aistudio.google.com/docs/pricing. Untuk rapat rahasia, pakai kunci berbayar.
+- Rapat: audio dan tangkapan layar jendela panggilan (setiap 15 detik, hanya bila judul jendelanya menunjukkan
+  panggilan) ditulis ke `%APPDATA%\Ucap\meetings`. Tangkapan layar hanya dikirim untuk pembicara yang belum bernama,
+  lalu dihapus. Jendela lain yang menutupi jendela rapat ikut tertangkap. Audio dihapus setelah 14 hari, atau begitu
+  notulen selesai bila "Simpan audio rapat" dimatikan. Menghapus rapat juga menghapus audionya.
+- Suara yang Anda minta diingat ada di `%APPDATA%\Ucap\voices` dan ikut dikirim ke Gemini bersama rapat berikutnya.
+  Hapus lewat **Beri nama pembicara**.
+- Minta izin peserta sebelum merekam rapat.
 - Pengaturan dan riwayat ada di `%APPDATA%\Ucap`. Hapus folder itu untuk mengatur ulang.
 
 ## Struktur kode
 
 | Modul | Isi |
 |---|---|
-| `ucap/audio.py` | Rekam mikrofon 16 kHz mono, deteksi hening/terlalu pendek, WAV |
+| `ucap/audio.py` | Rekam mikrofon dan suara speaker, deteksi hening/terlalu pendek, pencampuran untuk rapat |
+| `ucap/mp3.py` | MP3 dengan encoder bawaan Windows |
+| `ucap/meeting_audio.py` | Audio satu rapat di disk: tulis per detik, potong, cari saat hening |
+| `ucap/meeting_session.py` | Satu rapat dari rekaman sampai notulen; bisa dilanjutkan setelah terputus |
+| `ucap/transcriber.py` | Suara → giliran bicara (pembicara, waktu, bahasa, teks) |
+| `ucap/speakers.py` | Mengenali suara Anda, contoh suara antar bagian, suara yang diingat |
+| `ucap/meetings.py` | Rapat tersimpan, prompt notulen dan tanya jawab |
+| `ucap/accuracy.py` | Uji akurasi model dengan rekaman sendiri |
+| `ucap/player.py` | Memutar potongan audio |
 | `ucap/hotkey.py` | Mesin status tahan / ketuk-dua-kali / Esc + hook keyboard global |
 | `ucap/gemini_client.py` | Prompt sistem, strategi kunci → model per dikte, pemetaan pesan galat |
 | `ucap/keypool.py` | Daftar kunci, ingatan kuota (reset tengah malam Pasifik), hitungan permintaan |

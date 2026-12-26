@@ -8,15 +8,17 @@ import threading
 import time
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
 from . import __version__, audio, gemini_client, i18n, inserter, meetings, storage, updater
 from .commands import split_send
 from .errors import UcapError
-from .hotkey import HotkeyListener, HotkeyMachine, combos_conflict
+from .hotkey import HotkeyListener, HotkeyMachine, combos_conflict, format_combo
 from .keypool import MAX_KEYS, KeyPool
 from .meeting_session import MeetingSession
 from .snippets import clean_output, count_words, expand_snippets
+from .speakers import Voices
 from .styles import foreground_app, is_code_editor, style_for_app, window_title
 from .ui import theme
 
@@ -35,13 +37,18 @@ class UcapApp:
         self.qt = QApplication.instance() or QApplication(sys.argv)
         self.qt.setQuitOnLastWindowClosed(False)
         self.qt.setStyle("Fusion")
+        colors = self.qt.palette()
+        colors.setColor(QPalette.Link, QColor(theme.ACCENT_DARK))
+        self.qt.setPalette(colors)
         self.qt.setStyleSheet(theme.stylesheet())
         self.qt.setWindowIcon(theme.logo_icon())
         self.settings = storage.Settings()
         self.history = storage.History()
         self.stats = storage.Stats()
         self.meetings = meetings.MeetingStore()
-        self.meet: MeetingSession | None = None
+        self.voices = Voices()
+        self.meet: MeetingSession | None = None  # the meeting being recorded
+        self.jobs: dict[str, MeetingSession] = {}  # every meeting still being worked on, also the recorded one
         self.q: queue.Queue = queue.Queue()
         self.recorder = audio.Recorder()
         self.busy = False
@@ -102,8 +109,18 @@ class UcapApp:
             self.win.show_tab("gemini")
         if self.settings["check_updates"]:
             threading.Thread(target=lambda: self.post(("update", updater.check(__version__))), daemon=True).start()
-        if self.hotkey_conflicts():
+        if self.settings.reset_hotkeys:
+            self.settings.save()
+            QTimer.singleShot(1500, lambda: self.tray.notify(self.t("hotkey_reset", keys=", ".join(
+                f"{self.t(label)}: {format_combo(self.settings[k])}" for k, label in self.HOTKEYS
+                if k in self.settings.reset_hotkeys))))
+        elif self.hotkey_conflicts():
             QTimer.singleShot(1500, lambda: self.tray.notify(self.t("hotkey_conflict_saved")))
+        self.meetings.mark_interrupted()
+        waiting = sum(m.get("status") == "incomplete" for m in self.meetings.items)
+        if waiting:
+            QTimer.singleShot(4000, lambda: self.tray.notify(self.t("meet_interrupted", n=waiting)))
+        self.meetings.prune_audio()
         self._pump_timer.start()
         return self.qt.exec()
 
@@ -158,15 +175,15 @@ class UcapApp:
         return QMessageBox.question(self.win, "Ucap", self.t(key)) == QMessageBox.Yes
 
     def quit(self) -> None:
-        if self.meet and self.meet.state in ("recording", "processing") and not self._confirm("confirm_quit_meeting"):
-            return  # the meeting audio only exists in memory
+        if self.jobs and not self._confirm("confirm_quit_meeting"):
+            return
         try:
             self.listener.stop()
         except Exception:
             pass
         self.recorder.stop()
-        if self.meet and self.meet.state == "recording":
-            self.meet.abort()
+        if self.meet:
+            self.meet.stop()  # the sound is on disk; the next start offers to continue
         if self.tray:
             self.tray.stop()
         self.qt.quit()
@@ -474,66 +491,89 @@ class UcapApp:
 
     # ---- meetings ----
     def meeting_toggle(self) -> None:
-        if self.meet and self.meet.state == "recording":
-            self.meet.stop()
-        elif not self.meet or self.meet.state == "done":
-            if self.meet and self.meet.needs_retry and not self._confirm("confirm_new_meeting"):
-                return  # starting a new one would drop the parts that still can be retried
-            session = MeetingSession(self)
+        """Start recording, or stop and write the notes. Earlier meetings may still be processed meanwhile."""
+        if self.meet:
+            session, self.meet = self.meet, None
+            session.stop()
+        else:
             try:
+                session = MeetingSession(self, people=self.win.meeting_people())
                 session.start(self.settings["mic_device"])
-            except UcapError as err:
-                self._error(err)
+            except (UcapError, OSError) as err:  # microphone busy, or the disk is full
+                self._error(err if isinstance(err, UcapError) else UcapError("disk", str(err)))
                 return
-            self.meet = session
+            self.meet = self.jobs[session.m["id"]] = session
             self.pill.show_message(self.t("meet_started"), error=False, ms=1800)
-        self._meeting_changed()
+            if self.tray:
+                self.tray.notify(self.t("meet_started_note", hk=format_combo(self.settings["meeting_hotkey"])))
+        self._meeting_changed(select=session.m["id"])
 
     def _on_meeting_hotkey(self) -> None:
         if self._hotkey_paused:  # the user is recording a new hotkey
             return
-        was_recording = self.meet is not None and self.meet.state == "recording"
+        was_recording = self.meet is not None
         self.meeting_toggle()
         if was_recording:
             self.pill.show_message(self.t("meet_stopping"), error=False, ms=2000)
 
-    def meeting_retry(self) -> None:
-        if self.meet:
-            self.meet.retry()
-            self._meeting_changed()
+    def meeting_continue(self, meeting: dict, from_scratch: bool = False) -> None:
+        """Transcribe what is still missing (or everything again) and write the notes."""
+        if meeting["id"] in self.jobs:
+            return
+        if from_scratch:
+            meeting.update(turns=[], names={}, guessed=[], failed=[], unclear=[], upto=0.0, models=[])
+        self.meetings.update(meeting["id"], status="processing")
+        session = self.jobs[meeting["id"]] = MeetingSession(self, meeting)
+        session.process()
+        self._meeting_changed()
 
-    def _meeting_changed(self) -> None:
+    def _meeting_changed(self, select: str | None = None) -> None:
+        self.win.refresh_meetings_list(select=select)
         self.win.refresh_meeting()
         if self.tray:
-            self.tray.set_meeting(bool(self.meet and self.meet.state == "recording"))
+            self.tray.set_meeting(self.meet is not None)
 
-    def _on_meeting_progress(self) -> None:
-        self.win.refresh_meeting()
+    def _on_meeting_progress(self, _meeting_id) -> None:
+        self._meeting_changed()
 
-    def _on_meeting_done(self, meeting, _err) -> None:
-        if meeting is None:
-            self.meet = None
+    def _on_meeting_warning(self, key) -> None:
+        self.pill.show_message(self.t(key), error=True, ms=9000)
+        if self.tray:
+            self.tray.notify(self.t(key))
+
+    def _on_meeting_disk(self, detail) -> None:
+        if self.meet:
+            self.meeting_toggle()
+            self._error(UcapError("disk", detail))
+
+    def _on_meeting_done(self, meeting_id) -> None:
+        self.jobs = {k: s for k, s in self.jobs.items() if s.state != "done"}
+        self.meetings.prune_audio()
+        m = self.meetings.get(meeting_id) if meeting_id else None
+        if m is None:
             self.pill.show_message(self.t("meet_empty"), error=True, ms=3000)
+        elif m["status"] == "done":
+            self.pill.show_message(self.t("meet_saved", title=meetings.title_of(m, self.settings["ui_lang"])),
+                                   error=False, ms=4000)
         else:
-            if not self.meet.needs_retry:
-                self.meet = None
-            self.pill.show_message(self.t("meet_saved", title=meeting["title"]), error=False, ms=4000)
+            self.pill.show_message(self.t("meet_not_finished"), error=True, ms=6000)
         self.settings.save()
         self.win.refresh_keys()
-        self._meeting_changed()
-        self.win.refresh_meetings_list(select=meeting["id"] if meeting else None)
+        self._meeting_changed(select=meeting_id)
 
-    def ask_notes(self, question: str, callback, only: dict | None = None) -> None:
-        """callback(answer_or_None, error_or_None) on the GUI thread; `only` limits the question to one meeting."""
+    def ask_notes(self, question: str, callback, only: dict | None = None, history=()) -> None:
+        """callback(answer_or_None, error_or_None) on the GUI thread; `only` limits the question to one meeting,
+        `history` = earlier (question, answer) pairs of this chat."""
         notes = [only] if only else list(self.meetings.items)
-        model, available = self.settings["model"], list(self.settings["model_list"])
+        model, available = self.settings["meeting_model"], list(self.settings["model_list"])
 
         def work():
             try:
-                context = meetings.build_context(notes, question)
+                context = meetings.build_context(notes, " ".join([*(q for q, _ in history[-2:]), question]))
                 r = gemini_client.generate(self.pool, model, meetings.qa_prompt(),
-                                           [f"{context}\n\n# Question\n{question}"], available,
-                                           timeout_ms=meetings.CHUNK_TIMEOUT_MS, budget_s=120.0)
+                                           [f"{context}\n\n{meetings.chat_so_far(list(history))}# Question\n{question}"],
+                                           available, timeout_ms=120_000, budget_s=180.0,
+                                           chain=gemini_client.MEETING_CHAIN)
                 out, err = r["text"], None
             except Exception as exc:  # noqa: BLE001
                 out, err = None, gemini_client.classify_error(exc)

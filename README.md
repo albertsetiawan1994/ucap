@@ -4,7 +4,7 @@ Ucap adalah aplikasi dikte suara untuk Windows 10/11. Tahan satu tombol pintas, 
 teks yang sudah rapi langsung muncul di posisi kursor, di aplikasi apa pun (WhatsApp, Telegram, Slack,
 Teams, Outlook, Word, Chrome, dan lainnya).
 
-Suara Anda dikirim **sekali** ke Gemini API (Google), yang mengubahnya menjadi teks bersih: tanpa
+Suara Anda dikirim ke Gemini API (Google), yang mengubahnya menjadi teks bersih: tanpa
 "eh", "emm", "anu", lengkap dengan tanda baca, dan sesuai gaya tulisan aplikasi tujuan.
 
 ---
@@ -27,9 +27,15 @@ Suara Anda dikirim **sekali** ke Gemini API (Google), yang mengubahnya menjadi t
   dari 21 bahasa, termasuk **Hokkien Medan** (campur Indonesia/Inggris, ditulis dengan ejaan Latin gaya chat
   Medan: `Wa ai khi pasat, lu ai toe bo?`) dan **Hokkien (aksara Han)** (kata tanpa aksara umum ditulis dalam
   Pe̍h-ōe-jī).
-- Mode Otomatis memakai aturan dan kosakata Hokkien Medan yang sama dengan mode Hokkien Medan (lebih dari 500 kata dan
-  frasa, di `ucap/hokkien.py`). Ejaan Hokkien Medan tidak baku; kata yang ditulis lain dari kebiasaan Anda bisa
-  diajarkan lewat **Betulkan teks** di tab Riwayat.
+- Mode Otomatis mengenali bahasa apa pun, termasuk bahasa daerah, dan menulis tiap bahasa dengan ejaan bakunya sendiri.
+  Untuk Hokkien Medan, aturan dan kosakatanya sama dengan mode Hokkien Medan: hampir 1.000 ejaan di `ucap/hokkien.py`,
+  dicocokkan dengan lafal di Wiktionary dan sumber dari Medan. Tanda nada yang lolos dibuang. Ejaan Hokkien Medan tidak
+  baku; kata yang ditulis lain dari kebiasaan Anda bisa diajarkan lewat **Betulkan teks** di tab Riwayat.
+- **Periksa ulang** (tab Gemini, menyala bawaan): `gemini-transcribe-1`, model khusus suara dari Google, ikut mendengar.
+  Kalau kata-katanya sama, hasilnya langsung dipakai. Kalau berbeda, `gemini-3.8-flash` mendengarkan ulang dengan kedua
+  versi di depannya. Model suara itu tidak mengenal Hokkien, jadi pada bahasa Hokkien `gemini-3.8-flash` langsung ikut
+  mendengar. Bila model kedua lambat atau tidak tersedia, hasil model pertama yang dipakai.
+- Tidak ada pengenal suara yang selalu benar. Periksa nama, angka, dan kalimat Hokkien sebelum mengirim hal penting.
 - Aksara non-Latin diberi ejaan Latin dalam kurung: Mandarin → Pinyin, Hokkien → Pe̍h-ōe-jī, Jepang → romaji,
   Korea → romanisasi, lainnya → transliterasi umum. Contoh: `我们明天开会。(Wǒmen míngtiān kāihuì.)`.
   Bisa dimatikan di tab Umum. Berlaku juga untuk transkrip dan notulen rapat.
@@ -90,6 +96,14 @@ aplikasi, jalankan saat Windows mulai, bunyi penanda. Tampilan dalam Bahasa Indo
 
 Mulai dan hentikan dengan `Alt+Shift+M` (bisa diganti), tombol di tab Rapat, atau menu tray. Rapat berikutnya bisa
 langsung direkam selagi rapat sebelumnya masih diproses.
+
+**Ditanya otomatis**
+- Saat rapat online dimulai, kartu kecil di pojok kanan bawah bertanya apakah rapat mau direkam. Kartu tidak merebut
+  fokus, dan hilang setelah dijawab atau saat rapat selesai. Tiap rapat ditanya satu kali.
+- Dikenali: Zoom, Google Meet, Microsoft Teams, Webex, Slack, Skype, Lark, Jitsi, dan Whereby, juga panggilan WhatsApp,
+  Telegram, dan LINE yang lebih dari satu menit. Rapat tatap muka tidak bisa dikenali; mulai sendiri seperti biasa.
+- Untuk ini Ucap melihat tiap 5 detik program mana yang memakai mikrofon dan judul jendela yang terbuka. Ini hanya di
+  komputer Anda; tidak ada yang disimpan atau dikirim. Matikan lewat "Tanya mulai rekam saat ada rapat online".
 
 **Ucapan tidak hilang**
 - Mikrofon dan suara speaker (peserta online) ditulis ke disk setiap detik. Kalau laptop mati atau Ucap tertutup,
@@ -175,6 +189,8 @@ Pengguna versi lama: kunci tunggal yang sudah tersimpan otomatis menjadi kunci #
   Daftar disimpan, jadi tetap ada saat offline. Jika daftar gagal dimuat, dipakai daftar cadangan:
   `gemini-3.5-flash-lite`, `gemini-3.6-flash`, `gemini-3.1-flash-lite`.
 - Anda juga bisa mengetik nama model sendiri.
+- **Periksa ulang** memakai 2 sampai 3 permintaan per dikte dan bisa beberapa detik lebih lama. Dengan kunci berbayar,
+  `gemini-3.8-flash` lebih mahal daripada flash-lite; matikan kotaknya bila biaya lebih penting daripada ketelitian.
 - **Uji kunci** memeriksa kunci (daftar model) lalu mengirim satu permintaan kecil ke model yang dipilih,
   dan menampilkan waktu jawabnya. Model yang lebih besar (mis. `gemini-3.8-flash`) bisa jauh lebih lambat
   atau sering "sibuk". Daftar model diambil dari kunci valid pertama.
@@ -282,12 +298,14 @@ Merilis versi baru:
 | `ucap/audio.py` | Rekam mikrofon dan suara speaker, deteksi hening/terlalu pendek, pencampuran untuk rapat |
 | `ucap/mp3.py` | MP3 dengan encoder bawaan Windows |
 | `ucap/meeting_audio.py` | Audio satu rapat di disk: tulis per detik, potong, cari saat hening |
+| `ucap/calls.py` | Mengenali rapat online yang baru dimulai |
 | `ucap/meeting_session.py` | Satu rapat dari rekaman sampai notulen; bisa dilanjutkan setelah terputus |
 | `ucap/transcriber.py` | Suara → giliran bicara (pembicara, waktu, bahasa, teks) |
 | `ucap/speakers.py` | Mengenali suara Anda, contoh suara antar bagian, suara yang diingat |
 | `ucap/meetings.py` | Rapat tersimpan, prompt notulen dan tanya jawab |
 | `ucap/accuracy.py` | Koreksi pengguna: contoh untuk dikte berikutnya dan uji akurasi model |
 | `ucap/hokkien.py` | Ejaan dan kosakata Hokkien Medan |
+| `ucap/dictation.py` | Satu dikte didengar dua model; yang berbeda diputuskan model yang lebih kuat |
 | `ucap/player.py` | Memutar potongan audio |
 | `ucap/hotkey.py` | Mesin status tahan / ketuk-dua-kali / Esc + hook keyboard global |
 | `ucap/gemini_client.py` | Prompt sistem, strategi kunci → model per dikte, pemetaan pesan galat |

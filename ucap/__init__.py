@@ -1,4 +1,4 @@
 """Ucap — dikte suara untuk semua aplikasi Windows."""
 
 APP_NAME = "Ucap"
-__version__ = "1.4.1"
+__version__ = "1.5.0"

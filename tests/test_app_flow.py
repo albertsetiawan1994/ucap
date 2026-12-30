@@ -8,7 +8,7 @@ import pytest  # noqa: E402
 from ucap import gemini_client, inserter, storage  # noqa: E402
 
 JOB = {"wav": b"", "prompt": "p", "snippets": [], "target": (0, "wa.exe"), "command": False,
-       "voice_send": True, "secs": 3.0}
+       "voice_send": True, "secs": 3.0, "language": "auto", "names": [], "twice": False}
 
 
 @pytest.fixture
@@ -24,13 +24,13 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(inserter, "send_enter", lambda: a.log.append("enter") or True)
     monkeypatch.setattr(inserter, "copy_selection", lambda *x, **k: a.seen["selection"])
 
-    def transcribe(wav, pool, model, prompt, available, instruction="", examples=()):
+    def transcribe(wav, pool, model, prompt, available, instruction="", examples=(), **k):
         a.seen.update(instruction=instruction, examples=examples)
         return {"text": a.seen["reply"], "model": "m", "label": "A", "switched": False}
 
     monkeypatch.setattr(gemini_client, "transcribe", transcribe)
     yield a
-    for w in (a.win, a.pill):  # every window left alive makes the next one slower to build
+    for w in (a.win, a.pill, a.offer):  # every window left alive makes the next one slower to build
         w.hide()
         w.deleteLater()
     a.qt.sendPostedEvents(None, 52)  # QEvent.DeferredDelete
@@ -59,6 +59,13 @@ def test_command_mode_without_selection_reports_it(app):
     app._process({**JOB, "command": True}, "m", [], False)
     ev = app.q.get_nowait()
     assert ev[0] == "fail" and ev[1].code == "no_selection" and ev[2] is None and app.log == []
+
+
+def test_dictated_hokkien_loses_tone_marks_but_an_edited_text_keeps_its_accents(app):
+    app.seen["reply"] = "Wa ài khì pasat."
+    app._process(JOB, "m", [], False)
+    app._process({**JOB, "command": True}, "m", [], False)
+    assert app.log == [("paste", "Wa ai khi pasat."), ("paste", "Wa ài khì pasat.")]
 
 
 def test_app_set_to_off_does_not_record(app, monkeypatch):
@@ -279,13 +286,64 @@ def test_accuracy_dialog_measures_and_switches_the_model(app, monkeypatch):
         d._save()
     assert d.file is None and d.run.isEnabled()
     monkeypatch.setattr(accuracy, "compare", lambda pool, models, items, *a: [
-        {"model": "gemini-3.8-flash", "wrong": 0.1, "secs": 1.0}, {"model": models[0], "wrong": 0.3, "secs": 0.5}])
+        {"model": "gemini-3.8-flash", "twice": False, "wrong": 0.1, "secs": 1.0},
+        {"model": models[0], "twice": True, "wrong": 0.3, "secs": 0.5}])
     d._compare()
     name, call = app.q.get(timeout=5)
     call()
     assert "10%" in d.result.text() and not d.use.isHidden()
+    assert d.table.item(1, 0).text() == "gemini-3.5-flash-lite + periksa ulang"
     d.use.click()
     assert app.settings["model"] == "gemini-3.8-flash"
+
+
+def test_online_meeting_is_offered_once_and_only_when_it_makes_sense(app, monkeypatch):
+    from ucap import calls
+    toggled, heard = [], {"zoom.exe"}
+    clock = {"t": 0.0}
+    monkeypatch.setattr(calls, "mic_users", lambda: set(heard))
+    monkeypatch.setattr("ucap.app.screen.list_windows", lambda: [])
+    monkeypatch.setattr("ucap.app.time.monotonic", lambda: clock["t"])
+    monkeypatch.setattr(app, "meeting_toggle", lambda: toggled.append(1))
+    monkeypatch.setattr(app, "has_key", lambda: True)
+
+    def look(seconds):
+        for _ in range(seconds // 5):
+            app._look_for_meeting()
+            clock["t"] += 5
+
+    def next_meeting():
+        heard.clear()
+        look(60)
+        heard.add("zoom.exe")
+        look(20)
+
+    look(20)
+    assert app.offer.isVisible() and "Zoom" in app.offer.title.text() and not toggled
+    app.offer.no.click()
+    look(600)
+    assert not app.offer.isVisible() and not toggled        # no means no for this meeting
+    next_meeting()
+    app.offer.yes.click()
+    assert toggled == [1] and not app.offer.isVisible()
+    next_meeting()
+    assert app.offer.isVisible()
+    heard.clear()
+    look(60)
+    assert not app.offer.isVisible()                        # over before it was answered
+    app.meet = object()
+    next_meeting()
+    app.meet = None
+    look(60)
+    assert not app.offer.isVisible()                        # recorded and stopped early: not asked again
+    monkeypatch.setattr(app, "has_key", lambda: False)
+    next_meeting()
+    assert not app.offer.isVisible()                        # without a key there would be no notes
+    monkeypatch.setattr(app, "has_key", lambda: True)
+    next_meeting()
+    app.settings["meeting_offer"] = False
+    look(5)
+    assert not app.offer.isVisible()                        # switched off, also while the question is open
 
 
 def test_next_meeting_can_start_while_the_last_one_is_processed(app, monkeypatch):
@@ -302,9 +360,10 @@ def test_next_meeting_can_start_while_the_last_one_is_processed(app, monkeypatch
         loop = None
     monkeypatch.setattr(app_mod, "MeetingSession", Session)
     app.win._meet_people = "Budi,  Sari ,"
-    app.meeting_toggle()
+    app.offer.ask("Zoom")
+    app.meeting_toggle()                                    # started with the hotkey: the question is answered
     first = app.meet
-    assert first.m["people"] == ["Budi", "Sari"]
+    assert first.m["people"] == ["Budi", "Sari"] and not app.offer.isVisible()
     app.meeting_toggle()
     app.meeting_toggle()
     assert app.meet is not first and set(app.jobs) == {first.m["id"], app.meet.m["id"]}

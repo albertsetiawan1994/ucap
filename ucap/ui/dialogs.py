@@ -183,7 +183,8 @@ class AccuracyDialog:
 
     def _compare(self) -> None:
         s = self.app.settings
-        models = accuracy.candidates(s["model"], list(s["model_list"]))
+        available = list(s["model_list"])
+        models = accuracy.candidates(s["model"], available)
         language, dictionary = s["language"], list(s["dictionary"])
         self.run.setEnabled(False)
 
@@ -196,22 +197,24 @@ class AccuracyDialog:
             self.app.post(("call", call))
 
         def work():
-            rows = accuracy.compare(self.app.pool, models, self.data, language, dictionary, lambda done, total: on_gui(
-                self.result.setText, self.t("acc_running", done=done, total=total)), lambda: self.closed)
+            rows = accuracy.compare(self.app.pool, models, self.data, language, dictionary, available,
+                                    lambda done, total: on_gui(self.result.setText, self.t(
+                                        "acc_running", done=done, total=total)), lambda: self.closed)
             if rows:
                 on_gui(self._show, rows)
         threading.Thread(target=work, daemon=True).start()
 
     def _show(self, rows: list[dict]) -> None:
         self.run.setEnabled(True)
-        _fill(self.table, [(r["model"], self.t("acc_failed") if r["wrong"] is None else f"{r['wrong']:.0%}",
+        name = lambda r: self.t("acc_twice", model=r["model"]) if r["twice"] else r["model"]  # noqa: E731
+        _fill(self.table, [(name(r), self.t("acc_failed") if r["wrong"] is None else f"{r['wrong']:.0%}",
                             self.t("acc_secs", secs=f"{r['secs']:.1f}") if r["secs"] else "-") for r in rows])
         self.table.show()
         if rows[0]["wrong"] is None:
             self.result.setText(self.t("err_busy"))
             return
         self.best = rows[0]["model"]
-        self.result.setText(self.t("acc_best", model=self.best, wrong=f"{rows[0]['wrong']:.0%}"))
+        self.result.setText(self.t("acc_best", model=name(rows[0]), wrong=f"{rows[0]['wrong']:.0%}"))
         self.use.setText(self.t("acc_use", model=self.best))
         self.use.setVisible(self.best != self.app.settings["model"])
 

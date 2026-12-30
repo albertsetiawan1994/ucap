@@ -362,6 +362,7 @@ def test_pick_meeting_window():
             (3, "Zoom.exe", "Zoom Meeting")]
     assert pick_meeting_window(wins) == 3                      # a meeting app beats a browser tab
     assert pick_meeting_window(wins[:2]) == 2
+    assert pick_meeting_window([(8, "chrome.exe", "Meet \u2013 abc-defg-hij - Google Chrome")]) == 8   # with a dash
     assert pick_meeting_window(wins[:1]) == 0
     chats = [(4, "WhatsApp.Root.exe", "WhatsApp"), (5, "ms-teams.exe", "Chat | Microsoft Teams"),
              (6, "chrome.exe", "Zoom pricing - Google Chrome")]
@@ -477,6 +478,7 @@ def test_automatic_language_knows_as_much_hokkien_as_medan_mode():
     for lang in ("auto", "nan_mdn"):
         for p in (gc.build_system_prompt(lang, "casual"), transcriber.check_prompt(lang), transcriber.turns_prompt(lang)):
             assert hokkien.RULE in p and hokkien.WORD_LIST in p
+        assert "Batak" in gc.build_system_prompt("auto", "casual")     # any language, not only the usual three
         for p in (gc.build_command_prompt("casual", [], lang), meetings.summary_prompt(language=lang), meetings.qa_prompt(lang)):
             assert hokkien.WORD_LIST in p
     assert not any("cekoe" in gc.build_system_prompt(x, "casual") for x in ("id", "en", "zh", "ms"))
@@ -486,13 +488,15 @@ def test_automatic_language_knows_as_much_hokkien_as_medan_mode():
 def test_medan_word_list_is_clean():
     import re
     from ucap import hokkien
-    assert sum(words.count("(") for words in hokkien.WORDS.values()) > 500
+    assert sum(words.count("(") for words in hokkien.WORDS.values()) > 900
     assert hokkien.WORD_LIST.isascii()                             # chat spelling: no tone marks, no hanzi
     for topic, words in hokkien.WORDS.items():                      # every word has a meaning, brackets are balanced
         assert re.fullmatch(r"(?:[^()]+ \([^()]+\)(?:, |$))+", words), topic
     listed = set(re.findall(r"[a-z]+", re.sub(r"\([^()]*\)", "", " ".join(hokkien.WORDS.values()).lower())))
     assert not listed & {"lan", "lanciau", "chibai", "cibai", "simi"}   # swear words, or not Medan usage
     assert {"ciak", "hamik", "cumik", "talok", "tongkim", "macai", "emcai", "boe", "boi", "mia"} <= listed
+    # spelled without the puff of air that the sound does not have, and the other way round
+    assert not listed & {"chua", "chiau", "ciama", "cengkhi"} and {"cua", "ciau", "chiama", "chengkhi"} <= listed
 
 
 # ---- meeting notes readability ----
@@ -600,15 +604,19 @@ def test_accuracy_test_uses_own_corrections_and_no_fallback_model(tmp_path, monk
     again = accuracy.Corrections(tmp_path, tmp_path / "accuracy.json")
     assert [t for _, t in again.corrected()] == ["yang kedua", "yang pertama"]
 
-    def transcribe(wav, pool, model, prompt, chain, examples):
-        assert chain == () and examples == []
+    def transcribe(wav, pool, model, prompt, available, chain, examples, **k):
+        assert (chain == () or model == "gemini-3.8-flash") and examples == []
+        if model == "gemini-3.8-flash":                            # the second listener settles the difference
+            return {"text": "<heard>x</heard><text>yang pertama</text>", "switched": False}
         if model == "rusak":
             raise UcapError("busy")
         return {"text": "<heard>x</heard><text>yang kedua</text>"}
 
     monkeypatch.setattr(gc, "transcribe", transcribe)
-    rows = accuracy.compare(None, ["rusak", "bagus"], again, "id", [])
-    assert [(r["model"], r["wrong"]) for r in rows] == [("bagus", 0.25), ("rusak", None)]
+    monkeypatch.setattr("ucap.dictation._speech", lambda *a: "y")
+    rows = accuracy.compare(None, ["bagus", "rusak"], again, "id", [])
+    assert [(r["model"], r["twice"], r["wrong"]) for r in rows] == [
+        ("bagus", False, 0.25), ("bagus", True, 0.25), ("rusak", False, None)]
     assert accuracy.compare(None, ["bagus"], again, "id", [], cancelled=lambda: True) == []
 
 
@@ -674,11 +682,11 @@ def test_accuracy_test_waits_for_a_minute_limit_but_not_for_a_daily_one(tmp_path
         return {"text": "halo"}
 
     monkeypatch.setattr(gc, "transcribe", transcribe)
-    assert accuracy._hear(SimpleNamespace(earliest_reset=lambda: 1030.0), "m", "p", file) == ("halo", 0.0)
+    assert accuracy._hear(SimpleNamespace(earliest_reset=lambda: 1030.0), "m", "p", file, twice=False) == ("halo", 0.0)
     assert slept == [31.0]
     calls.clear()
     with pytest.raises(UcapError):
-        accuracy._hear(SimpleNamespace(earliest_reset=lambda: 50_000.0), "m", "p", file)
+        accuracy._hear(SimpleNamespace(earliest_reset=lambda: 50_000.0), "m", "p", file, twice=False)
     assert len(slept) == 1
 
 

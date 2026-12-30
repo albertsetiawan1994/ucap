@@ -4,13 +4,13 @@ from __future__ import annotations
 import re
 
 # Screenshots of a normal chat window must never be sent, so titles are matched as whole words/phrases.
-MEETING_APPS = {"zoom.exe", "webex.exe", "ciscocollabhost.exe", "atmgr.exe"}  # these only hold meetings
+MEETING_APPS = {"zoom.exe", "zoomhybridconf.exe", "webex.exe", "ciscocollabhost.exe", "atmgr.exe"}  # only for meetings
 CHAT_APPS = {"ms-teams.exe", "teams.exe", "slack.exe", "discord.exe", "skype.exe", "lark.exe", "whatsapp.exe",
              "whatsapp.root.exe"}  # open all day for chat; channels may be called "meeting-notes" or "Rapat ..."
 MEETING_TITLE = re.compile(r"\b(meeting|webinar|rapat|call)\b")
 CALL_TITLE = re.compile(r"\b(call|huddle|panggilan)\b|\bmeeting (with|in)\b|\brapat (dengan|di)\b")
 BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"}
-BROWSER_CALL_TITLES = ("meet -", "google meet", "zoom meeting", "jitsi", "whereby", "webex meeting")
+BROWSER_CALL_TITLES = ("meet -", "meet \u2013", "google meet", "zoom meeting", "jitsi", "whereby", "webex meeting")
 MAX_WIDTH = 1280
 
 

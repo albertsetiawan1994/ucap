@@ -173,7 +173,8 @@ def _spelling(names) -> list[str]:
 _WORDS_RULES = (
     "Write complete sentences with punctuation. Leave out filler words (eh, em, um, uh) but keep particles such as "
     "lah, la, lo, leh, meh, sia. Never drop words: quiet or unclear words must still be written, as your best guess. "
-    "Write what was said: never rephrase, summarize, translate or replace a word with a different one.")
+    "Write what was said: never rephrase, summarize, translate or replace a word with a different one. Check the "
+    "spelling: every word must exist in the language it was spoken in (names, slang and Hokkien words do).")
 _LANG_CODES = ("id, en, zh, yue, ms, jv, su, nan (Hokkien), ...; for a mix, all of them, the one with the most words "
                "first, e.g. 'id, nan'")
 
@@ -313,7 +314,8 @@ class Transcriber:
                 if t[2] not in ids:
                     ids[t[2]] = new_speaker()
                 t[2] = ids[t[2]]
-        return [[round(s + start, 1), round(e + start, 1), *rest] for s, e, *rest in tidy(turns, length)]
+        return [[round(s + start, 1), round(e + start, 1), who, lang, hokkien.plain(text, self.language)]
+                for s, e, who, lang, text in tidy(turns, length)]
 
     def _listen(self, sound, spans, lead) -> list[list] | None:
         """The speech model's turns, or None when it cannot do the job and the general model must."""

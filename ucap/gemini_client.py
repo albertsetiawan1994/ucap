@@ -11,11 +11,13 @@ from .styles import STYLE_RULES
 
 LANGUAGE_RULES = {
     # the same Hokkien rule as the Medan mode, so that automatic detection never knows fewer words
-    "auto": "The speaker may use any language and may switch languages mid-sentence (code-switching). Most often it is "
-            "Indonesian, English or Medan Hokkien, also all three in one sentence; Mandarin and other languages occur "
-            "too. Decide for every phrase which language it is, also in a recording of only a few words. Transcribe "
-            "each part in the language it was spoken, in that language's own script; never translate. Words that are "
-            "clearly Indonesian or English stay Indonesian or English. " + hokkien.RULE,
+    "auto": "The speaker may use any language, also a regional one (Javanese, Sundanese, Batak, Minang, Malay, Teochew, "
+            "Hakka, Cantonese, ...), and may switch languages mid-sentence (code-switching). Most often it is "
+            "Indonesian, English or Medan Hokkien, also all three in one sentence. Decide for every phrase which "
+            "language it is, also in a recording of only a few words, and never force another language into one of "
+            "these three. Transcribe each part in the language it was spoken, in that language's own script and normal "
+            "spelling; never translate. Words that are clearly Indonesian or English stay Indonesian or English. "
+            + hokkien.RULE,
     "nan": "The speaker uses Hokkien (Min Nan), often mixed with Indonesian or Mandarin. Write Hokkien in Chinese "
            "characters as used for Taiwanese Hokkien; for a Hokkien word with no common character, write its "
            "Pe̍h-ōe-jī romanization instead. Indonesian and Mandarin parts stay as spoken. Never translate "
@@ -69,7 +71,10 @@ OUTPUT_FORMAT = (
     "Listen to the whole recording carefully and write <heard> first, word for word, as it sounds: quiet, fast, "
     "foreign or unfamiliar words included. Then make <text> from <heard> with the rules above. <text> keeps "
     "the words of <heard>: it only removes fillers, applies self-corrections, formatting and the writing style, "
-    "and fixes punctuation. Never add content, translate, rephrase, or replace a word with a different word. "
+    "and fixes punctuation and spelling. Check every word of <text>: it must exist in the language it was spoken in "
+    "and be spelled the way that language normally is. A word that does not exist was misheard or misspelled: listen "
+    "to it again and write the word that was really said. Names, brands, slang, informal words and Hokkien words do "
+    "exist. Never add content, translate, rephrase, or replace a word with a different word. "
     "If the audio contains no speech, answer <heard></heard><text></text>.")
 
 
@@ -312,7 +317,8 @@ def generate(pool, model: str, system_prompt: str, contents: list, available: li
             try:
                 cfg = types.GenerateContentConfig(**{
                     "system_instruction": system_prompt, "temperature": 0.0,
-                    "http_options": types.HttpOptions(timeout=int(min(timeout_ms, remaining * 1000)),
+                    # the SDK passes the limit on to Gemini, which refuses less than 10 s
+                    "http_options": types.HttpOptions(timeout=int(max(10_000, min(timeout_ms, remaining * 1000))),
                                                       api_version=api_version),
                     **(config or {})})
                 secret = pool.secret_of(key["id"])
@@ -346,10 +352,10 @@ def generate(pool, model: str, system_prompt: str, contents: list, available: li
 
 def transcribe(wav_bytes: bytes, pool, model: str, system_prompt: str, available: list[str] | None = None,
                client_factory=None, clock=time.monotonic, instruction: str = USER_INSTRUCTION, chain=MODEL_CHAIN,
-               examples=()) -> dict:
+               examples=(), **limits) -> dict:
     """One dictation through the key pool; `instruction` is the text sent along. `examples` = (sound, mime type, what
     was said) of earlier dictations: shown as requests already answered, so the model hears this voice and sees how
-    this user spells."""
+    this user spells. `limits` = timeout_ms, budget_s and config of `generate`."""
     from google.genai import types
     contents = [types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"), instruction]
     if examples:
@@ -357,7 +363,7 @@ def transcribe(wav_bytes: bytes, pool, model: str, system_prompt: str, available
         for sound, mime, said in reversed(examples):
             contents[:0] = [types.UserContent([types.Part.from_bytes(data=sound, mime_type=mime), instruction]),
                             types.ModelContent(f"<heard>{said}</heard>\n<text>{said}</text>")]
-    return generate(pool, model, system_prompt, contents, available, client_factory, clock, chain=chain)
+    return generate(pool, model, system_prompt, contents, available, client_factory, clock, chain=chain, **limits)
 
 
 def test_key(api_key: str, model: str, client=None) -> dict:

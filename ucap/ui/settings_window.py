@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QButtonGroup, QChe
                                QListWidget, QListWidgetItem, QScrollArea, QStackedWidget, QTableWidget, QTableWidgetItem,
                                QTextBrowser, QVBoxLayout, QWidget)
 
-from .. import __version__, i18n, meetings, player, speakers, transcriber
+from .. import __version__, dictation, i18n, meetings, player, speakers, transcriber
 from ..audio import list_input_devices
 from ..dictionary import suggest_terms
 from ..errors import UcapError
@@ -609,7 +609,7 @@ class SettingsWindow(QWidget):
         mrow.addSpacing(12)
         self.model_box = QComboBox()
         self.model_box.setEditable(True)
-        self.model_box.setMinimumWidth(260)
+        self.model_box.setMinimumWidth(200)
         self.model_box.currentTextChanged.connect(
             lambda v: self._changed("model", v.strip() or DEFAULT_MODEL))
         mrow.addWidget(self.model_box)
@@ -618,6 +618,12 @@ class SettingsWindow(QWidget):
         mrow.addStretch()
         lay.addLayout(mrow)
         lay.addWidget(_label(self.t("model_note", default=DEFAULT_MODEL), "Muted", wrap=True))
+        cb = QCheckBox(self.t("double_check"))
+        cb.setChecked(bool(self.app.settings["double_check"]))
+        cb.toggled.connect(lambda v: self._changed("double_check", v))
+        lay.addWidget(cb)
+        lay.addWidget(_label(self.t("double_check_note", speech=transcriber.SPEECH_MODEL, strong=dictation.STRONG[0]),
+                             "Muted", wrap=True))
         mrow = QHBoxLayout()
         mrow.addWidget(_label(self.t("meeting_model"), "Field"))
         mrow.addSpacing(12)
@@ -1042,7 +1048,7 @@ class SettingsWindow(QWidget):
             self.meet_who.addLayout(row, stretch)
         lay.addLayout(self.meet_who)
         options = _Flow(spacing=18)
-        for key in ("meeting_system_audio", "meeting_screen_speakers", "meeting_keep_audio"):
+        for key in ("meeting_offer", "meeting_system_audio", "meeting_screen_speakers", "meeting_keep_audio"):
             cb = QCheckBox(self.t(key.replace("meeting_", "meet_"), days=meetings.AUDIO_DAYS))
             if key == "meeting_keep_audio":
                 cb.setToolTip(self.t("meet_keep_audio_tip"))

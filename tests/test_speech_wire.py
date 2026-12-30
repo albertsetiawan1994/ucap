@@ -113,6 +113,23 @@ def test_corrected_recordings_are_sent_as_answered_requests(server):
     assert [c["role"] for c in seen[1][1]["contents"]] == ["user"]   # nothing corrected yet: as before
 
 
+def test_dictation_with_two_listeners_as_google_documents_it(server):
+    from ucap import dictation
+    dictation._no_speech_model.clear()
+    _, seen = server
+    pool = KeyPool([{"id": "1", "label": "A", "enabled": True}], lambda _: "not-a-real-key")
+    r = dictation.dictate(b"RIFF", pool, "gemini-3.5-flash-lite", "SYS", names=["Kubernetes"])
+    by_model = {path.split("/")[-1].split(":")[0]: (path, body) for path, body in seen}
+    assert set(by_model) == {"gemini-3.5-flash-lite", "gemini-transcribe-1", "gemini-3.8-flash"} and len(seen) == 3
+    path, body = by_model["gemini-transcribe-1"]
+    cfg = {k.replace("_", "").lower(): v for k, v in body["generationConfig"]["audioTranscriptionConfig"].items()}
+    assert path.startswith("/v1beta/") and cfg == {"customvocabulary": ["Kubernetes"]} and "systemInstruction" not in body
+    path, body = by_model["gemini-3.8-flash"]
+    assert body["generationConfig"]["thinkingConfig"] == {"thinking_level": "LOW"}   # Gemini reads both spellings
+    assert "B: Selamat pagi semua. Good morning." in body["contents"][0]["parts"][1]["text"]
+    assert r["model"] == "gemini-3.8-flash"
+
+
 def test_mixed_speech_is_checked_by_the_general_model(server, sound):
     _, seen = server
     turns, *_ = run(sound, "auto")

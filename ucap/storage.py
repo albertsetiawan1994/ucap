@@ -29,6 +29,7 @@ DEFAULT_SETTINGS = {
     "mic_device": None,  # None = Windows default input
     "language": "auto",  # auto | id | en
     "model": DEFAULT_MODEL,
+    "double_check": True,  # a second model listens too; where they differ a stronger one decides (see dictation.py)
     "model_list": [],  # cached from models.list(); empty = use FALLBACK_MODELS
     "keys": [],  # [{"id", "label", "enabled", "invalid"}] in try order; secrets only in keyring
     "keys_migrated": False,
@@ -39,6 +40,7 @@ DEFAULT_SETTINGS = {
     "start_with_windows": False,
     "sound_cues": True,
     "keep_audio": False,
+    "meeting_offer": True,  # ask whether to record when an online meeting begins (see calls.py)
     "meeting_screen_speakers": True,  # screenshots of the meeting window name the speakers
     "meeting_keep_audio": True,  # keep a meeting's sound for meetings.AUDIO_DAYS, to replay or process it again
     "meeting_model": "",  # model for checking transcripts, notes and questions; "" = strongest free one available
@@ -172,9 +174,9 @@ class Stats:
 
 
 # Settings that move between PCs; API keys and the cached model list never leave Credential Manager / this PC.
-EXPORT_KEYS = ("hotkey", "command_hotkey", "paste_hotkey", "meeting_hotkey", "voice_send", "use_window_title", "romanize", "language", "model", "dictionary",
+EXPORT_KEYS = ("hotkey", "command_hotkey", "paste_hotkey", "meeting_hotkey", "voice_send", "use_window_title", "romanize", "language", "model", "double_check", "dictionary",
                "snippets", "app_styles", "default_style", "sound_cues", "ui_lang", "meeting_system_audio",
-               "meeting_screen_speakers", "meeting_keep_audio", "meeting_model", "my_name")
+               "meeting_offer", "meeting_screen_speakers", "meeting_keep_audio", "meeting_model", "my_name")
 
 
 def export_settings(settings: dict) -> dict:

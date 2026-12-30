@@ -143,6 +143,10 @@ def stylesheet() -> str:
     QPushButton[accent="true"] {{ background: {ACCENT}; color: white; border-color: {ACCENT}; font-weight: 700; }}
     QPushButton[accent="true"]:hover {{ background: {ACCENT_DARK}; border-color: {ACCENT_DARK}; }}
     QPushButton:disabled {{ color: #A3ABBC; background: {SUBTLE}; }}
+    QFrame#Ask {{ background: {INK}; border: 1px solid #3A4663; border-radius: 14px; }}
+    QFrame#Ask QLabel {{ background: transparent; color: white; }}
+    QFrame#Ask QPushButton[accent="false"] {{ background: {INK_2}; color: white; border-color: #3A4663; }}
+    QFrame#Ask QPushButton[accent="false"]:hover {{ background: #31405F; }}
     QLineEdit, QComboBox, QPlainTextEdit, QTextEdit {{ background: {CARD}; border: 1px solid {LINE};
         border-radius: 10px; padding: 6px 10px; selection-background-color: {ACCENT_SOFT}; selection-color: {TEXT}; }}
     QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus {{ border: 1px solid {ACCENT}; }}

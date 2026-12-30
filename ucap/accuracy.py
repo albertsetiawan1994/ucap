@@ -10,8 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import dictation, hokkien, mp3, storage
 from . import gemini_client as gc
-from . import mp3, storage
 from .errors import UcapError
 from .snippets import clean_output, split_words
 
@@ -122,13 +122,13 @@ def candidates(current: str, available: list[str]) -> list[str]:
     return list(dict.fromkeys([current, *(m for m in CANDIDATES if not available or m in available)]))
 
 
-def _hear(pool, model: str, prompt: str, file: Path, examples=()) -> tuple[str, float]:
+def _hear(pool, model: str, prompt: str, file: Path, language: str = "auto", **how) -> tuple[str, float]:
     """(text, seconds) from this very model: no fallback, or the numbers would belong to another one."""
     for last_try in (False, True):
         start = time.monotonic()
         try:
-            r = gc.transcribe(file.read_bytes(), pool, model, prompt, chain=(), examples=examples)
-            return clean_output(r["text"]), time.monotonic() - start
+            r = dictation.dictate(file.read_bytes(), pool, model, prompt, language=language, chain=(), **how)
+            return hokkien.plain(clean_output(r["text"]), language), time.monotonic() - start
         except UcapError as err:
             wait = (pool.earliest_reset() or 0) - time.time() if err.code == "quota" else 0
             if last_try or not 0 < wait < 70:  # a per-minute limit is worth waiting for, a daily one is not
@@ -136,27 +136,30 @@ def _hear(pool, model: str, prompt: str, file: Path, examples=()) -> tuple[str, 
             time.sleep(wait + 1)
 
 
-def compare(pool, models: list[str], data: Corrections, language: str, dictionary: list[str],
+def compare(pool, models: list[str], data: Corrections, language: str, dictionary: list[str], available=(),
             progress=lambda done, total: None, cancelled=lambda: False) -> list[dict]:
-    """[{"model", "wrong": share of wrong words or None, "secs"}], best first."""
+    """[{"model", "twice", "wrong": share of wrong words or None, "secs"}], best first: every model alone, and the
+    first one also with the second listener (see dictation.py)."""
     prompt = gc.build_system_prompt(language, "casual", dictionary)
-    items = data.corrected()
+    items, runs = data.corrected(), [*((m, False) for m in models), (models[0], True)]
     out, done = [], 0
-    for model in models:
+    for model, twice in runs:
         wrong = total = answered = 0
         spent = 0.0
         for file, truth in items:
             if cancelled():
                 return []
             try:
-                heard, secs = _hear(pool, model, prompt, file, data.examples(without=file))
+                heard, secs = _hear(pool, model, prompt, file, language, available=available, names=dictionary,
+                                    examples=data.examples(without=file), twice=twice)
                 bad, n = wrong_words(truth, heard)
                 wrong, total, answered, spent = wrong + bad, total + n, answered + 1, spent + secs
             except (UcapError, OSError):
                 pass
             done += 1
-            progress(done, len(models) * len(items))
+            progress(done, len(runs) * len(items))
         # a model that failed on many recordings was measured on other sentences than the rest: not comparable
         ok = total and answered >= 0.8 * len(items)
-        out.append({"model": model, "wrong": wrong / total if ok else None, "secs": spent / answered if answered else 0})
+        out.append({"model": model, "twice": twice, "wrong": wrong / total if ok else None,
+                    "secs": spent / answered if answered else 0})
     return sorted(out, key=lambda r: (r["wrong"] is None, r["wrong"] or 0))

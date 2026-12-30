@@ -11,7 +11,8 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
-from . import __version__, accuracy, audio, gemini_client, i18n, inserter, meetings, storage, updater
+from . import (__version__, accuracy, audio, calls, dictation, gemini_client, hokkien, i18n, inserter, meetings,
+               screen, storage, updater)
 from .commands import split_send
 from .errors import UcapError
 from .hotkey import HotkeyListener, HotkeyMachine, combos_conflict, format_combo
@@ -24,6 +25,7 @@ from .ui import theme
 
 
 STOP_TAIL_MS = 300  # keep recording a moment after release: people let go while saying the last word
+LOOK_MS = 5000  # how often to look for an online meeting (about 1 ms each time)
 
 
 def _beep(freq: int, ms: int) -> None:
@@ -65,10 +67,13 @@ class UcapApp:
         self.pool = KeyPool(self.settings["keys"], self.secret,
                             None if screenshot else storage.data_dir() / "quota.json")
 
+        from .ui.ask import MeetingAsk
         from .ui.pill import Pill
         from .ui.settings_window import SettingsWindow
         self.pill = Pill(level_source=lambda: self.recorder.level)
         self.win = SettingsWindow(self)
+        self.offer = MeetingAsk(self.t, lambda: self.meet or self.meeting_toggle())
+        self.calls = calls.Watch()
         self.machine = HotkeyMachine(self.settings["hotkey"], lambda m: self._hk_start(m, "dictate"),
                                      self._hk_stop, self._hk_cancel)
         self.cmd_machine = HotkeyMachine(self.settings["command_hotkey"], lambda m: self._hk_start(m, "command"),
@@ -78,6 +83,7 @@ class UcapApp:
         self.listener = HotkeyListener(list(self.machines.values()))
         self.tray = None
         self._pump_timer = QTimer(interval=30, timeout=self._pump)
+        self._look_timer = QTimer(interval=LOOK_MS, timeout=self._look_for_meeting)
 
     # ---- thread-safe entry point (hook / worker threads) ----
     def post(self, ev) -> None:
@@ -122,6 +128,7 @@ class UcapApp:
             QTimer.singleShot(4000, lambda: self.tray.notify(self.t("meet_interrupted", n=waiting)))
         self.meetings.prune_audio()
         self._pump_timer.start()
+        self._look_timer.start()
         return self.qt.exec()
 
     HOTKEYS = (("hotkey", "hotkey"), ("command_hotkey", "cmd_hotkey"), ("paste_hotkey", "paste_hotkey"),
@@ -277,6 +284,7 @@ class UcapApp:
             storage.prune_audio()
         self._start_job({"wav": wav, "prompt": prompt, "snippets": [] if command else list(s["snippets"]),
                          "target": self.target, "command": command, "voice_send": bool(s["voice_send"]),
+                         "language": s["language"], "names": list(s["dictionary"]), "twice": bool(s["double_check"]),
                          "secs": samples.size / audio.SAMPLE_RATE}, label="cmd_label" if command else "processing")
 
     def _start_job(self, job, refocus=False, label="processing"):
@@ -294,18 +302,19 @@ class UcapApp:
 
     def _process(self, job, model, available, refocus):
         try:
-            instruction, examples = gemini_client.USER_INSTRUCTION, ()
             if job.get("command"):
                 inserter.wait_keys_released()
                 selected = inserter.copy_selection(inserter.WinClipboard(), inserter.send_ctrl_c)
                 if not selected:
                     raise UcapError("no_selection")
-                instruction = gemini_client.command_instruction(selected)
+                r = gemini_client.transcribe(job["wav"], self.pool, model, job["prompt"], available,
+                                             instruction=gemini_client.command_instruction(selected))
+                text = clean_output(r["text"])
             else:
-                examples = accuracy.Corrections().examples()
-            r = gemini_client.transcribe(job["wav"], self.pool, model, job["prompt"], available,
-                                         instruction=instruction, examples=examples)
-            text = expand_snippets(clean_output(r["text"]), job["snippets"])
+                r = dictation.dictate(job["wav"], self.pool, model, job["prompt"], available, job["language"],
+                                      job["names"], accuracy.Corrections().examples(), job["twice"])
+                text = hokkien.plain(clean_output(r["text"]), job["language"])
+            text = expand_snippets(text, job["snippets"])
             send = False
             if job.get("voice_send") and not job.get("command"):
                 text, send = split_send(text)
@@ -492,6 +501,21 @@ class UcapApp:
         self.post(("paste_last",))
 
     # ---- meetings ----
+    def _look_for_meeting(self) -> None:
+        """Ask once per online meeting whether to record it. Also looks on during a recording: when that is stopped
+        early, the same meeting is not asked about again."""
+        if not self.settings["meeting_offer"]:
+            self.offer.hide()
+            return
+        try:
+            name = self.calls.check(calls.mic_users(), screen.list_windows(), time.monotonic())
+        except OSError:  # the audio service is restarting
+            return
+        if name and not self.meet and self.has_key():
+            self.offer.ask(name)
+        elif name == "":
+            self.offer.hide()
+
     def meeting_toggle(self) -> None:
         """Start recording, or stop and write the notes. Earlier meetings may still be processed meanwhile."""
         if self.meet:
@@ -505,6 +529,7 @@ class UcapApp:
                 self._error(err if isinstance(err, UcapError) else UcapError("disk", str(err)))
                 return
             self.meet = self.jobs[session.m["id"]] = session
+            self.offer.hide()
             self.pill.show_message(self.t("meet_started"), error=False, ms=1800)
             if self.tray:
                 self.tray.notify(self.t("meet_started_note", hk=format_combo(self.settings["meeting_hotkey"])))
